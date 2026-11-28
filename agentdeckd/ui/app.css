@@ -2438,22 +2438,53 @@ a.btn { text-decoration: none; }
   .chooser-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
 }
 
-/* 项目对话：首次打开时问要不要发现状提示词 */
-.chat-prompt-text {
-  margin: 0 0 12px;
-  max-height: 150px;
-  overflow: auto;
+/* 项目对话：每次新开对话前选择发不发、发什么 */
+.chat-prompt-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.chat-prompt-mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color .13s, background .13s;
+}
+.chat-prompt-mode:hover { background: var(--surface-3); }
+.chat-prompt-mode:has(input:checked) {
+  border-color: rgba(var(--accent-rgb), .45);
+  background: rgba(var(--accent-rgb), .06);
+}
+.chat-prompt-mode input { margin: 2px 0 0; accent-color: var(--accent); flex: none; }
+.chat-prompt-mode span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.chat-prompt-mode b { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.chat-prompt-mode small { font-size: 10.5px; line-height: 1.35; color: var(--text-faint); }
+.chat-prompt-field[hidden] { display: none; }
+.chat-prompt-field textarea {
+  width: 100%;
+  min-height: 150px;
+  max-height: 280px;
   padding: 10px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   border-radius: 10px;
   background: var(--surface-2);
+  color: var(--text);
   font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--text-dim);
-  white-space: pre-wrap;
+  font-size: 11.5px;
+  line-height: 1.65;
+  resize: vertical;
+  outline: none;
 }
-.chat-prompt-remember { margin-bottom: 4px; }
+.chat-prompt-field textarea:focus { border-color: var(--accent); }
+@media (max-width: 620px) {
+  .chat-prompt-modes { grid-template-columns: 1fr; }
+}
 
 /* 仓库详情弹窗：本地同步 + 平台信息 + 令牌 */
 .repo-card { width: min(580px, 94vw); }

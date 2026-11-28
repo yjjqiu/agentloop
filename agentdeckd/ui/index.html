@@ -417,9 +417,8 @@
           <div class="set-row">
             <div class="set-row-text">
               <b>项目对话提示词</b>
-              <small>每个项目第一次打开对话终端时会问「要不要先发一段现状汇报」，并记住选择；这里可以清掉所有记住的选择，下次重新询问。</small>
+              <small>每次新开对话前都会让你选：不发送、发送现状提示词，或自定义内容。选择只对本次生效，不再按项目记住。</small>
             </div>
-            <button id="chatPromptReset" class="btn mini" type="button">重新询问</button>
           </div>
           <p class="pane-hint">面板内容随项目切换自动刷新；关闭后可以从这里重新打开。</p>
         </div>
@@ -566,20 +565,33 @@
 </div>
 
 <div class="modal" id="chatPromptModal" hidden>
-  <div class="modal-card narrow">
+  <div class="modal-card">
     <div class="modal-head">
-      <h2>要发现状提示词吗？</h2>
-      <p>项目对话会先让 CLI 通读项目、汇报进度和功能树，并要求不修改代码。这次发不发？</p>
+      <h2>这次要带启动提示词吗？</h2>
+      <p>选择只对这次新对话生效，不会记住。发送内容可以在下面直接改；多行会自动合并成一行。</p>
     </div>
-    <pre class="chat-prompt-text" id="chatPromptText"></pre>
-    <label class="set-switch chat-prompt-remember">
-      <input type="checkbox" id="chatPromptRemember" checked>
-      记住这个选择，以后不再询问
-    </label>
+    <div class="chat-prompt-modes" id="chatPromptModes" role="radiogroup" aria-label="启动提示词选择">
+      <label class="chat-prompt-mode">
+        <input type="radio" name="chatPromptMode" value="none" checked>
+        <span><b>不发</b><small>开一个干净的终端</small></span>
+      </label>
+      <label class="chat-prompt-mode">
+        <input type="radio" name="chatPromptMode" value="builtin">
+        <span><b>现状提示词</b><small>通读项目并汇报，先不改代码</small></span>
+      </label>
+      <label class="chat-prompt-mode">
+        <input type="radio" name="chatPromptMode" value="custom">
+        <span><b>自定义</b><small>自己写这一条指令</small></span>
+      </label>
+    </div>
+    <div class="field chat-prompt-field" id="chatPromptField" hidden>
+      <label for="chatPromptText">启动内容</label>
+      <textarea id="chatPromptText" rows="8" spellcheck="false" placeholder="输入这次要发送给 CLI 的话"></textarea>
+    </div>
     <div class="modal-foot">
       <span class="modal-hint"><kbd>Esc</kbd> 取消</span>
-      <button id="chatPromptSkip" class="btn ghost" type="button">不发，直接开始</button>
-      <button id="chatPromptSend" class="btn primary" type="button">发送并开始</button>
+      <button id="chatPromptCancel" class="btn ghost" type="button">取消</button>
+      <button id="chatPromptStart" class="btn primary" type="button">开始对话</button>
     </div>
   </div>
 </div>

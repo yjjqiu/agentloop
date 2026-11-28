@@ -2847,6 +2847,7 @@ const chatState = {
   chooser: false, // true = 正在选择终端，不自动拉起 CLI
   starting: false,
   prefAgent: '', // 上次保存的 CLI，用来在选择页标「上次使用」
+  promptText: '', // 服务端给出的现状提示词，供启动前预览 / 编辑
   chooserSig: '',
 };
 
@@ -2864,6 +2865,7 @@ async function loadChatPrefs(root, force) {
   chatState.agent = (pref && pref.agent) || '';
   chatState.mode = (pref && pref.mode) || '';
   chatState.prefAgent = chatState.agent;
+  chatState.promptText = (pref && pref.prompt) || '';
   renderChatBar();
 }
 
@@ -3541,7 +3543,7 @@ function renderChatChooser(force = false) {
   hint.classList.toggle('busy', chatState.starting);
   hint.textContent = chatState.starting
     ? '正在启动终端…'
-    : '同一款 CLI 会沿用上次的启动模式；打开后可在顶部切换。全屏 CLI 里滚轮可翻页。';
+    : '同一款 CLI 会沿用上次的启动模式；打开后可在顶部切换。点开后会先问要不要带启动提示词。全屏 CLI 里滚轮可翻页。';
 }
 
 // startProjectChatWith 用选择页点中的 CLI 开一段全新对话。
@@ -3562,23 +3564,24 @@ async function startProjectChat(fresh = false) {
   }
   if (chatState.starting) return;
   chatState.starting = true;
-  renderChatChooser();
   const btn = $('chatNew');
   if (btn) btn.disabled = true;
   try {
-    let result = await api.projectChat(state.active, { agent: chatState.agent, mode: chatState.mode, fresh });
-    // 这个项目还没选过「发不发提示词」，先问一次，别擅自发。
-    if (result && result.needChoice) {
-      const choice = await askChatPrompt(result.prompt);
-      if (!choice) return;
-      result = await api.projectChat(state.active, {
-        agent: chatState.agent,
-        mode: chatState.mode,
-        sendPrompt: choice.send,
-        remember: choice.remember,
-        fresh,
-      });
+    // 新开对话先让用户决定发不发、发什么；选择只对本次生效。
+    let choice = { send: false, text: '' };
+    if (fresh) {
+      const picked = await askChatPromptChoice();
+      if (!picked) return;
+      choice = picked;
     }
+    renderChatChooser();
+    const result = await api.projectChat(state.active, {
+      agent: chatState.agent,
+      mode: chatState.mode,
+      fresh,
+      sendPrompt: choice.send,
+      prompt: choice.text || '',
+    });
     if (result?.session) {
       chatState.agent = result.agent || chatState.agent;
       chatState.mode = result.mode || chatState.mode;
@@ -3600,17 +3603,58 @@ async function startProjectChat(fresh = false) {
   }
 }
 
-// askChatPrompt 弹一次「发不发现状提示词」，返回 {send, remember}；取消返回 null。
+// ——— 项目对话启动提示词：每次新开对话都让用户选发不发、发什么 ———
+// 返回 {send, text}；取消返回 null。选择只对本次启动生效。
 let chatPromptResolve = null;
 
-function askChatPrompt(text) {
+async function askChatPromptChoice() {
   const modal = $('chatPromptModal');
-  $('chatPromptText').textContent = text || '';
-  $('chatPromptRemember').checked = true;
+  if (!modal) return { send: false, text: '' };
+  if (!chatState.promptText && state.active) {
+    const pref = await req(`/api/v1/projects/chat/config?root=${encodeURIComponent(state.active)}`).catch(() => null);
+    chatState.promptText = (pref && pref.prompt) || '';
+  }
+  setChatPromptMode('none');
+  $('chatPromptText').value = chatState.promptText || '';
   modal.hidden = false;
+  $('chatPromptStart').focus();
   return new Promise((resolve) => {
     chatPromptResolve = resolve;
   });
+}
+
+function chatPromptModeValue() {
+  return document.querySelector('input[name="chatPromptMode"]:checked')?.value || 'none';
+}
+
+// setChatPromptMode 切换「不发 / 现状 / 自定义」，同步内容框和按钮。
+function setChatPromptMode(mode) {
+  const wanted = mode || 'none';
+  document.querySelectorAll('input[name="chatPromptMode"]').forEach((radio) => {
+    radio.checked = radio.value === wanted;
+  });
+  const field = $('chatPromptField');
+  const area = $('chatPromptText');
+  if (wanted === 'none') {
+    field.hidden = true;
+  } else {
+    field.hidden = false;
+    if (wanted === 'builtin') {
+      area.value = chatState.promptText || '';
+    } else if (area.value === chatState.promptText) {
+      // 从「现状提示词」切到「自定义」时清空，方便直接写自己的。
+      area.value = '';
+    }
+  }
+  syncChatPromptStart();
+}
+
+function syncChatPromptStart() {
+  const mode = chatPromptModeValue();
+  const button = $('chatPromptStart');
+  const filled = Boolean($('chatPromptText').value.trim());
+  button.disabled = mode !== 'none' && !filled;
+  button.textContent = mode === 'none' ? '不发送，直接开始' : '发送并开始';
 }
 
 function closeChatPrompt(choice) {
@@ -3620,15 +3664,27 @@ function closeChatPrompt(choice) {
   if (resolve) resolve(choice);
 }
 
-$('chatPromptSend').addEventListener('click', () => closeChatPrompt({
-  send: true,
-  remember: $('chatPromptRemember').checked,
-}));
-$('chatPromptSkip').addEventListener('click', () => closeChatPrompt({
-  send: false,
-  remember: $('chatPromptRemember').checked,
-}));
-$('chatPromptCancel')?.addEventListener('click', () => closeChatPrompt(null));
+document.querySelectorAll('input[name="chatPromptMode"]').forEach((radio) => {
+  radio.addEventListener('change', () => setChatPromptMode(radio.value));
+});
+$('chatPromptText').addEventListener('input', syncChatPromptStart);
+$('chatPromptText').addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    event.preventDefault();
+    $('chatPromptStart').click();
+  }
+});
+$('chatPromptStart').addEventListener('click', () => {
+  const mode = chatPromptModeValue();
+  if (mode === 'none') {
+    closeChatPrompt({ send: false, text: '' });
+    return;
+  }
+  const text = $('chatPromptText').value.trim();
+  if (!text) return;
+  closeChatPrompt({ send: true, text });
+});
+$('chatPromptCancel').addEventListener('click', () => closeChatPrompt(null));
 $('chatPromptModal').addEventListener('click', (event) => {
   if (event.target === $('chatPromptModal')) closeChatPrompt(null);
 });
@@ -3744,14 +3800,6 @@ $('wfPanelToggle').addEventListener('change', (event) => setPanelVisible(event.t
 $('wfPanelOpen').addEventListener('click', () => {
   setPanelVisible(true);
   $('settingsModal').hidden = true;
-});
-$('chatPromptReset')?.addEventListener('click', async () => {
-  try {
-    await req('/api/v1/projects/chat/prompt/reset', { method: 'POST' });
-    boardToast?.('已清除记住的选择，下次打开项目对话会重新询问');
-  } catch (error) {
-    boardToast?.(`清除失败：${error.message || error}`);
-  }
 });
 $('pkgCancel').addEventListener('click', closePkgPrompt);
 $('pkgOk').addEventListener('click', () => { confirmPkgPrompt(); });

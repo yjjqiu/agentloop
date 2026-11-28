@@ -13,12 +13,34 @@ import (
 	"time"
 )
 
+// maxChatPrompt 限制一次启动提示词的大小，避免误贴整份文件。
+const maxChatPrompt = 32 << 10
+
 // projectChatPrompt 是项目对话的第一条指令：先看再答，明确禁止直接改代码。
 const projectChatPrompt = "先不要修改任何代码。请通读这个项目的现状并汇报：" +
 	"1) artifacts/ 下每个任务的 workflow-state.json 现在做到哪个阶段、卡在哪里；" +
 	"2) README 和 docs 里的功能清单，整理成功能树（已完成 / 进行中 / 计划）；" +
 	"3) git 最近提交和未提交改动说明当前在做什么；" +
 	"4) 你建议的下一步。用简洁中文分条回答，不要贴大段代码。"
+
+// resolveChatPrompt 把「这次发不发」的明确选择翻译成要发送的内容。
+// sendPrompt 为 nil 且没给自定义内容时 needChoice=true，表示调用方还没选。
+func resolveChatPrompt(sendPrompt *bool, custom string) (prompt string, needChoice bool) {
+	custom = strings.TrimSpace(custom)
+	if sendPrompt == nil {
+		if custom == "" {
+			return "", true
+		}
+		return custom, false
+	}
+	if !*sendPrompt {
+		return "", false
+	}
+	if custom != "" {
+		return custom, false
+	}
+	return projectChatPrompt, false
+}
 
 // registerChatRoutes 注册项目对话入口（开对话 + 读写该项目的对话偏好）。
 func (a *App) registerChatRoutes(mux *http.ServeMux) {
@@ -34,7 +56,8 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 			"root":       root,
 			"agent":      pref.Agent,
 			"mode":       pref.Mode,
-			"sendPrompt": pref.SendPrompt, // null 表示还没选过
+			"sendPrompt": pref.SendPrompt, // null 表示还没选过（旧字段，仅兼容）
+			"prompt":     projectChatPrompt,
 		})
 	})
 
@@ -78,12 +101,16 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 			Root       string `json:"root"`
 			Agent      string `json:"agent"`
 			Mode       string `json:"mode"`
-			SendPrompt *bool  `json:"sendPrompt"` // 这次发不发提示词
-			Remember   *bool  `json:"remember"`   // 要不要记住（默认记住）
+			SendPrompt *bool  `json:"sendPrompt"` // 这次发不发提示词，必须由调用方明确指定
+			Prompt     string `json:"prompt"`     // 这次发送的内容；空串表示用内置现状提示词
 			Fresh      bool   `json:"fresh"`      // 开一段全新对话，丢弃上次的恢复点
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Root) == "" {
 			writeError(w, http.StatusBadRequest, "缺少 root")
+			return
+		}
+		if len(body.Prompt) > maxChatPrompt {
+			writeError(w, http.StatusBadRequest, "提示词太长（上限 32KB）")
 			return
 		}
 		root, err := a.projectRoot(body.Root)
@@ -92,22 +119,16 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 			return
 		}
 		pref := a.config.ChatPrefFor(root)
-		// 这次没指定就按记住的选择；都没有就先问一次，别擅自发送。
-		decision := pref.SendPrompt
-		if body.SendPrompt != nil {
-			decision = body.SendPrompt
-		}
-		if decision == nil {
+		// 「发不发」只认本次请求的明确选择，不再沿用项目记忆：
+		// 从选择页点进终端时，不该被悄悄塞一段话。
+		prompt, needChoice := resolveChatPrompt(body.SendPrompt, body.Prompt)
+		if needChoice {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":         false,
 				"needChoice": true,
 				"prompt":     projectChatPrompt,
 			})
 			return
-		}
-		prompt := projectChatPrompt
-		if !*decision {
-			prompt = ""
 		}
 		agent, ok := a.pickChatAgent(root, strings.TrimSpace(body.Agent))
 		if !ok {
@@ -131,13 +152,10 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 		}
 		session.SetAgent(agent.ID)
 		session.SetTitle("项目对话 · " + baseName(root))
-		// 记住这次的选择，下次打开不再问。
+		// 记住这次用的 CLI / 模式，但提示词选择只对本次生效。
 		pref.Agent, pref.Mode = agent.ID, mode
 		if body.Fresh {
 			pref.ResumeID = ""
-		}
-		if body.SendPrompt != nil && (body.Remember == nil || *body.Remember) {
-			pref.SendPrompt = body.SendPrompt
 		}
 		a.config.SetChatPref(root, pref)
 		// 记下这次 Claude 的会话 id，daemon 重启后好接着聊。

@@ -167,10 +167,10 @@ CLI 列表顶部有两个版本操作：
 | GET | `/api/v1/workflows?root=` | 扫 `artifacts/*/workflow-state.json` |
 | GET | `/api/v1/projects/overview?root=` | 项目资料看板：`{root,name,git{branch,dirty,changed[],commits[]},docs[],manifests[],artifacts[],tree[],scannedAt}`；`root` 必须是已登记项目 |
 | GET | `/api/v1/projects/file?path=` | 预览单个文本文件 `{path,name,size,modTime,content}`；限已登记项目内、≤512KB、非二进制 |
-| POST | `/api/v1/projects/chat` | 「项目对话」：在项目根目录开一个终端 `{root, agent?, mode?, sendPrompt?, remember?, fresh?}`；没选过发不发提示词时返回 `{ok:false,needChoice:true,prompt}`，选过才开终端，返回 `{ok,agent,mode,sendPrompt,resumed,session}`。Claude Code 有上次的会话文件且 `fresh` 不为 true 时自动 `--resume`，`resumed=true` |
-| GET | `/api/v1/projects/chat/config?root=` | 读该项目的项目对话偏好：`{root,agent,mode,sendPrompt}`（`sendPrompt` 为 `null` 表示还没选过） |
-| POST | `/api/v1/projects/chat/config` | 保存项目对话偏好 `{root,agent,mode,sendPrompt?}`，下次「新对话」按它启动 |
-| POST | `/api/v1/projects/chat/prompt/reset` | 清掉所有项目记住的「发不发提示词」选择，下次打开重新询问 |
+| POST | `/api/v1/projects/chat` | 「项目对话」：在项目根目录开一个终端 `{root, agent?, mode?, sendPrompt?, prompt?, fresh?}`。`sendPrompt` 是本次发不发的明确选择（false 不发；true 时 `prompt` 非空就发自定义内容，否则发内置现状提示词）；不传 `sendPrompt` 且 `prompt` 为空才返回 `{ok:false,needChoice:true,prompt}`。返回 `{ok,agent,mode,sendPrompt,resumed,session}`。Claude Code 有上次的会话文件且 `fresh` 不为 true 时自动 `--resume`，`resumed=true` |
+| GET | `/api/v1/projects/chat/config?root=` | 读该项目的项目对话偏好：`{root,agent,mode,sendPrompt,prompt}`（`prompt` 是内置现状提示词，启动弹窗用它预览；`sendPrompt` 是旧字段，已不用于自动发送） |
+| POST | `/api/v1/projects/chat/config` | 保存项目对话偏好 `{root,agent,mode,sendPrompt?}`，下次「新对话」按它启动（`sendPrompt` 仅兼容旧客户端，不再影响是否发送） |
+| POST | `/api/v1/projects/chat/prompt/reset` | 兼容旧客户端：清掉历史版本记住的「发不发提示词」选择；新版本每次启动都会询问，不再使用这个记忆 |
 | GET | `/api/v1/projects/git?root=` | 项目仓库入口：读 `git remote -v` + 当前分支，返回 `{isRepo,branch,repos[{platform,remoteName,host,owner,name,slug,url,remote}]}`；`platform` 是 `github` / `atomgit` / `other`，不联网 |
 | GET | `/api/v1/projects/git/sync?root=` | 本地同步状态：`{isRepo,branch,upstream,ahead,behind,dirty}`，纯本地 |
 | POST | `/api/v1/projects/git/sync` | 执行同步 `{root,action:fetch\|pull\|push,remote?}`，返回 `{ok,action,output,status,error?}`；`fetch` 只抓指定远端，凭据走系统 git |
@@ -368,13 +368,14 @@ CLI 表现一致。
 下面是可用的 CLI 卡片（带「上次使用」标记）；点已有对话回到原终端，点 CLI 卡片才新开一个。
 默认不发提醒、不开终端，避免没想聊天也占一个 PTY。
 
-第一次开某个项目的对话终端时会先问「要不要发现状提示词」：
+点 CLI 卡片后、终端真正启动前，会弹一次「这次要带启动提示词吗」：
 
-- 选「发送并开始」才会把 `project_chat.go` 里的 `projectChatPrompt` 发进去（先读 `artifacts/` 的
-  `workflow-state.json`、README/docs 的功能清单、git 最近提交，汇报进度和功能树，并要求先不改代码）；
-  选「不发」就是干净终端
-- 默认勾选「记住这个选择，以后不再询问」，选择按项目存进 `chatPrefs`，之后打开不再弹窗；
-  想重新问一遍：设置 → 工作流 → 「项目对话提示词 → 重新询问」（清掉所有项目记住的选择）
+- 三个选项，默认「不发」，选择只对本次生效，不再按项目记住
+- 「现状提示词」会把 `project_chat.go` 里的 `projectChatPrompt` 发进去（先读 `artifacts/` 的
+  `workflow-state.json`、README/docs 的功能清单、git 最近提交，汇报进度和功能树，并要求先不改代码），
+  内容在弹窗里可以直接改
+- 「自定义」自己写这一条启动指令（最多 32KB），发给 CLI 时会合并成一行
+- 取消弹窗则这次不开终端，回到选择页
 - 用哪款 CLI、哪种启动模式：对话页顶部两个下拉（CLI / 启动模式），改完立即落盘，
   点「新对话」按新配置起一个；选择页点已有对话回到原终端，点 CLI 卡片则按该 CLI 新开一段
 - 选择优先级：本次指定 > 该项目保存的偏好 > 该项目 TASK-01 配的 CLI > Claude Code >

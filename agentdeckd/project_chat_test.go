@@ -82,3 +82,32 @@ func TestCanResumeClaudeFindsTranscript(t *testing.T) {
 		t.Fatal("会话文件不存在时不应恢复")
 	}
 }
+
+// TestResolveChatPrompt 覆盖启动前「发不发、发什么」的选择：
+// 只有调用方明确给了 sendPrompt 或自定义内容才会发送，绝不沿用旧偏好。
+func TestResolveChatPrompt(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name       string
+		sendPrompt *bool
+		custom     string
+		want       string
+		needChoice bool
+	}{
+		{name: "没选过", sendPrompt: nil, want: "", needChoice: true},
+		{name: "只给自定义内容", sendPrompt: nil, custom: "看一下现状", want: "看一下现状"},
+		{name: "明确不发", sendPrompt: &no, custom: "忽略我", want: ""},
+		{name: "明确发内置", sendPrompt: &yes, want: projectChatPrompt},
+		{name: "明确发自定义", sendPrompt: &yes, custom: "  只看 README  ", want: "只看 README"},
+		{name: "不发优先", sendPrompt: &no, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, needChoice := resolveChatPrompt(tc.sendPrompt, tc.custom)
+			if got != tc.want || needChoice != tc.needChoice {
+				t.Fatalf("resolveChatPrompt(%v, %q) = (%q, %v)，期望 (%q, %v)",
+					tc.sendPrompt, tc.custom, got, needChoice, tc.want, tc.needChoice)
+			}
+		})
+	}
+}
