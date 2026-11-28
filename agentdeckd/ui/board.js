@@ -828,9 +828,10 @@ let wfPanelPref = true; // 用户是否要显示右侧工作流面板（设置�
 
 function applyView() {
   const chat = state.view === 'chat';
+  const choosing = chat && typeof chatState !== 'undefined' && chatState.chooser;
   const tab = boardState.tab === 'board' ? 'board' : 'terminal';
   const chatBar = $('chatBar');
-  if (chatBar) chatBar.hidden = !chat;
+  if (chatBar) chatBar.hidden = !chat || choosing;
   // 仓库入口只在项目对话页出现，SOP 开发不掺和。
   const repoBar = $('chatRepoBar');
   if (repoBar) repoBar.hidden = !chat;
@@ -840,10 +841,18 @@ function applyView() {
   }
   const tabs = $('sopTabs');
   if (tabs) tabs.hidden = chat;
-  document.querySelector('.term-card').hidden = chat ? false : tab !== 'terminal';
+  const card = document.querySelector('.term-card');
+  card.hidden = chat ? false : tab !== 'terminal';
+  card.classList.toggle('choosing', Boolean(choosing));
+  const chooser = $('chatChooser');
+  if (chooser) chooser.hidden = !choosing;
   $('projectBoard').hidden = chat || tab !== 'board';
   const docsEl = $('chatDocs');
   if (docsEl) docsEl.hidden = !chat;
+  // 资料面板左侧的拖拽条只在项目对话页出现。
+  const resizer = $('docsResizer');
+  if (resizer) resizer.hidden = !chat;
+  if (chat && typeof applyDocsWidth === 'function') applyDocsWidth();
   // 右侧只能有一个面板：SOP 终端页放工作流，项目对话页放资料。
   panel.hidden = chat || tab === 'board' || !wfPanelPref;
   document.querySelectorAll('#sopTabs .seg-btn').forEach((btn) => {
@@ -859,6 +868,8 @@ function applyView() {
   } else if (tab === 'board') {
     renderBoard(true).catch(() => {});
   }
+  // 选择页和资料面板同时在：左边选终端，右边照常看项目资料。
+  if (choosing && typeof renderChatChooser === 'function') renderChatChooser();
 }
 
 // switchTab 切到 SOP 开发视图的某个页签。

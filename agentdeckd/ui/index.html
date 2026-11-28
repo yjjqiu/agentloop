@@ -124,6 +124,24 @@
               <button class="chat-repo" id="repoAtomgit" type="button" title="这个项目对应的 AtomGit 仓库"></button>
             </span>
           </div>
+          <div class="chat-chooser" id="chatChooser" hidden>
+            <div class="chooser-head">
+              <span class="chooser-eyebrow">项目对话</span>
+              <h2 id="chooserTitle">选择一个终端</h2>
+              <p id="chooserSub">继续已有对话，或用某个 CLI 开一个新的。默认不会自动打开终端。</p>
+            </div>
+            <div class="chooser-body">
+              <section class="chooser-group" id="chooserExisting" hidden>
+                <h3>继续已有对话</h3>
+                <div class="chooser-list" id="chooserSessions"></div>
+              </section>
+              <section class="chooser-group">
+                <h3>用 CLI 开新对话</h3>
+                <div class="chooser-grid" id="chooserClis"></div>
+                <p class="chooser-hint" id="chooserHint"></p>
+              </section>
+            </div>
+          </div>
           <div class="term-bar">
             <span class="term-ava" id="termAva"></span>
             <span class="term-dot" id="termDot"></span>
@@ -285,6 +303,8 @@
         </span>
       </div>
     </section>
+
+    <div class="panel-resizer" id="docsResizer" role="separator" aria-orientation="vertical" aria-label="调整项目资料面板宽度" title="左右拖动调整项目资料宽度，双击恢复默认" tabindex="0" hidden></div>
 
     <section class="panel panel-docs" id="chatDocs" hidden>
       <div class="panel-head">
@@ -695,6 +715,7 @@
 </div>
 
 <script src="vendor/xterm.js"></script>
+<script src="vendor/addon-webgl.js"></script>
 <script src="vendor/addon-fit.js"></script>
 <script src="brand-logos.js?v=0.4.4"></script>
 <script src="avatars.js?v=0.4.4"></script>

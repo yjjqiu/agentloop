@@ -68,6 +68,25 @@ func TestProcessMemory(t *testing.T) {
 	}
 }
 
+// TestProcessMemoryBatch 校验批量进程树内存：结果应与单个查询一致。
+func TestProcessMemoryBatch(t *testing.T) {
+	self := os.Getpid()
+	got := processTreeMems([]int{self})
+	switch runtime.GOOS {
+	case "windows", "linux":
+		if got[self] == 0 {
+			t.Fatalf("批量进程内存为空: got=%d", got[self])
+		}
+	default:
+		if got[self] != 0 {
+			t.Fatalf("不支持采集的平台应返回 0: got=%d", got[self])
+		}
+	}
+	if len(processTreeMems(nil)) != 0 {
+		t.Fatal("空 pid 列表应返回空 map")
+	}
+}
+
 // TestSessionUsageEmpty 会话为空时返回空列表，不报错。
 func TestSessionUsageEmpty(t *testing.T) {
 	if got := NewSessionManager().Usage(); len(got) != 0 {

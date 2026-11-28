@@ -99,7 +99,7 @@ const api = {
   saveCli: (payload) => req('/api/v1/clis/config', { method: 'POST', body: JSON.stringify(payload) }),
   resetCli: (id) => req('/api/v1/clis/reset', { method: 'POST', body: JSON.stringify({ id }) }),
   installLocal: (payload) => req('/api/v1/install', { method: 'POST', body: JSON.stringify(payload) }),
-  sysinfo: () => req('/api/v1/sysinfo'),
+  sysinfo: (detail) => req(`/api/v1/sysinfo${detail ? '?detail=1' : ''}`),
   sessions: () => req('/api/v1/sessions').then((r) => r.sessions || []),
   spawn: (options) => req('/api/v1/sessions', { method: 'POST', body: JSON.stringify(options) })
     .then((r) => ({ ok: true, ...r.session }))
@@ -157,6 +157,8 @@ const termClose = $('termClose');
 
 const sessions = new Map();
 let activeId = '';
+// 重启项目对话时会先移除旧终端；这次移除不要跳回选择页。
+let suppressChatChooser = false;
 let selectedCli = '';
 let clis = [];
 
@@ -1250,6 +1252,8 @@ async function refresh(force = false) {
     renderRail();
     renderTermBar();
   }
+  // 选择页上的「继续已有对话」要跟着会话状态更新。
+  if (state.view === 'chat' && chatState.chooser) renderChatChooser();
 
   const signature = JSON.stringify(enriched.map((p) => [p.path, p.runs]));
   if (!force && signature === state.signature) return;
@@ -1303,7 +1307,8 @@ function paintSysMeter(data) {
 }
 
 async function refreshSysMeter() {
-  const data = await api.sysinfo().catch(() => null);
+  // 只有资源面板打开时才要每个终端的明细；平时只取整机内存/磁盘，避免每次全表扫进程。
+  const data = await api.sysinfo(sysOpen).catch(() => null);
   if (data) paintSysMeter(data);
 }
 
@@ -1453,12 +1458,63 @@ function makeTerminal(session) {
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(host);
+  bindTerminalWheel(session, host, term);
   term.onData((data) => api.write(session.id, data));
 
   session.host = host;
   session.term = term;
   session.fit = fit;
   return session;
+}
+
+// bindTerminalWheel 处理全屏 TUI 的滚轮。
+// Claude Code 这类 TUI 跑在 alternate buffer 里，没有终端回滚缓冲区；xterm 会把滚轮
+// 当成鼠标事件吞掉，页面也滚不动。这里把滚轮翻译成 PageUp/PageDown 交给 CLI 自己翻页。
+// 普通 shell（有回滚缓冲）保持原生滚轮滚动。
+function bindTerminalWheel(session, host, term) {
+  let acc = 0;
+  let lastAt = 0;
+  host.addEventListener('wheel', (event) => {
+    let buffer;
+    try { buffer = term.buffer.active; } catch { return; }
+    const noScrollback = buffer.type === 'alternate'
+      || (buffer.type === 'normal' && buffer.baseY === 0 && buffer.length <= term.rows);
+    if (!noScrollback) {
+      acc = 0;
+      return;
+    }
+    // 按住 Shift 时放给页面自己滚，不再转成翻页键。
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      event.stopPropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+    acc += event.deltaY * scale;
+    const now = performance.now();
+    if (Math.abs(acc) < 24 || now - lastAt < 70) return;
+    const up = acc < 0;
+    acc = 0;
+    lastAt = now;
+    api.write(session.id, up ? '\u001b[5~' : '\u001b[6~');
+  }, { capture: true, passive: false });
+}
+
+// enableWebgl 在终端第一次可见时切到 WebGL 渲染；不支持就继续用 DOM 渲染。
+function enableWebgl(session) {
+  if (!session.term || session.webglTried) return;
+  session.webglTried = true;
+  if (typeof WebglAddon === 'undefined') return;
+  try {
+    const addon = new WebglAddon.WebglAddon();
+    addon.onContextLoss(() => {
+      addon.dispose();
+      session.webgl = null;
+    });
+    session.term.loadAddon(addon);
+    session.webgl = addon;
+  } catch { /* 远程桌面 / 无 WebGL 时回退 DOM 渲染 */ }
 }
 
 function fitActive() {
@@ -1478,7 +1534,7 @@ function ensureTerminal(session) {
 
 // terminalVisible 判断当前界面是否正在显示终端（项目对话页或 SOP 终端页签）。
 function terminalVisible() {
-  if (state.view === 'chat') return true;
+  if (state.view === 'chat') return !chatState.chooser;
   return !(typeof boardState !== 'undefined' && boardState.tab === 'board');
 }
 
@@ -1495,8 +1551,8 @@ function syncStreams() {
 function openStream(session) {
   if (session.source) return;
   ensureTerminal(session);
-  // 重连时服务端会补发整段缓冲，先清屏避免和旧内容叠在一起。
-  session.term.reset();
+  enableWebgl(session);
+  // 不再每次重连都 reset 并重放整段缓冲：带上已收到的字节数，服务端只补差量。
   streamSession(session);
 }
 
@@ -1559,7 +1615,11 @@ function setActive(id) {
   renderRail();
   syncStreams();
   refreshContext();
-  if (session) requestAnimationFrame(() => { fitActive(); session.term.focus(); });
+  if (session) requestAnimationFrame(() => {
+    enableWebgl(session);
+    fitActive();
+    session.term.focus();
+  });
 }
 
 // —— 上下文额度 ——
@@ -1623,6 +1683,7 @@ function startContextPolling() {
   clearInterval(ctxTimer);
   ctxTimer = setInterval(() => {
     if (document.hidden) return;
+    if (state.view === 'chat' && chatState.chooser) return;
     const sopBoard = typeof boardState !== 'undefined' && state.view !== 'chat' && boardState.tab !== 'terminal';
     if (sopBoard) return;
     refreshContext();
@@ -1633,6 +1694,7 @@ function startContextPolling() {
 function removeSession(id) {
   const session = sessions.get(id);
   if (!session) return;
+  const activeChat = state.view === 'chat' && activeId === id && isChatSession(session);
   session.source?.close();
   session.term?.dispose();
   session.host?.remove();
@@ -1645,6 +1707,8 @@ function removeSession(id) {
     renderRail();
   }
   emptyState.hidden = sessions.size > 0;
+  // 在项目对话页关掉当前对话终端后回到选择页，别自动切到别的终端去。
+  if (activeChat && !suppressChatChooser) showChatChooser();
 }
 
 async function createSession({ command, cwd, agent = '' }) {
@@ -1674,7 +1738,9 @@ async function restartActive() {
   // 项目对话重启 = 重开一段对话，留在项目对话页。
   if (isChatSession(session) && typeof startProjectChat === 'function') {
     api.kill(session.id);
+    suppressChatChooser = true;
     removeSession(session.id);
+    suppressChatChooser = false;
     await startProjectChat(true);
     return;
   }
@@ -1689,7 +1755,15 @@ async function restartActive() {
 // attachSession 把 daemon 里已有的会话接到界面上（刷新后也能恢复）。
 // focus=false 时只登记到左侧列表，不抢占当前页面。
 function attachSession(info, focus = true) {
-  if (sessions.has(info.id)) return;
+  if (sessions.has(info.id)) {
+    const existing = sessions.get(info.id);
+    // daemon 重启后会话 id 可能被复用：代次变了就丢掉旧的差量进度。
+    if (info.startedAt && existing.gen !== info.startedAt) {
+      existing.gen = info.startedAt;
+      existing.received = 0;
+    }
+    return;
+  }
   const session = {
     id: info.id,
     label: info.label || 'terminal',
@@ -1698,6 +1772,8 @@ function attachSession(info, focus = true) {
     cwd: info.cwd,
     state: info.state || 'running',
     agent: info.agent || '',
+    gen: Number(info.startedAt) || 0,
+    received: 0,
   };
   sessions.set(session.id, session);
   if (focus) setActive(session.id);
@@ -2762,7 +2838,17 @@ $('termFork').addEventListener('click', async () => {
 });
 // —— 项目对话：左侧每个项目下的只读入口，右侧固定显示项目资料 ——
 // 和 SOP 开发完全分开：这里不建流水线、不写 artifacts，只读项目现状。
-const chatState = { root: '', agent: '', mode: '', clis: [], clisAt: 0 };
+const chatState = {
+  root: '',
+  agent: '',
+  mode: '',
+  clis: [],
+  clisAt: 0,
+  chooser: false, // true = 正在选择终端，不自动拉起 CLI
+  starting: false,
+  prefAgent: '', // 上次保存的 CLI，用来在选择页标「上次使用」
+  chooserSig: '',
+};
 
 function chatCliList() {
   return (chatState.clis || []).filter((cli) => cli.path && cli.enabled !== false);
@@ -2777,6 +2863,7 @@ async function loadChatPrefs(root, force) {
   const pref = await req(`/api/v1/projects/chat/config?root=${encodeURIComponent(root)}`).catch(() => null);
   chatState.agent = (pref && pref.agent) || '';
   chatState.mode = (pref && pref.mode) || '';
+  chatState.prefAgent = chatState.agent;
   renderChatBar();
 }
 
@@ -3205,13 +3292,129 @@ async function saveChatPref() {
       method: 'POST',
       body: JSON.stringify({ root: state.active, agent: chatState.agent, mode: chatState.mode }),
     });
+    chatState.prefAgent = chatState.agent;
     boardToast?.('项目对话设置已保存，新对话按这个配置启动');
   } catch (error) {
     boardToast?.(`保存失败：${error.message || error}`);
   }
 }
 
-// openProjectChat 进入某个项目的对话页：已有对话就接着用，没有就开一个。
+// —— 项目资料面板宽度：左边缘拖拽，宽度记在本地 ——
+const DOCS_WIDTH_KEY = 'agentdeck.docsWidth';
+const DOCS_MIN_WIDTH = 300;
+const DOCS_MAX_WIDTH = 1100;
+const DOCS_DEFAULT_WIDTH = 420;
+let docsPreferred = readDocsWidth();
+
+function readDocsWidth() {
+  try {
+    const value = Number(localStorage.getItem(DOCS_WIDTH_KEY));
+    if (Number.isFinite(value) && value > 0) return value;
+  } catch { /* 隐私模式下没有 localStorage */ }
+  return DOCS_DEFAULT_WIDTH;
+}
+
+function saveDocsWidth() {
+  try { localStorage.setItem(DOCS_WIDTH_KEY, String(Math.round(docsPreferred))); } catch { /* ignore */ }
+}
+
+// docsMaxWidth 给主区至少留出侧栏和终端的位置。
+function docsMaxWidth() {
+  return Math.max(DOCS_MIN_WIDTH, Math.min(DOCS_MAX_WIDTH, window.innerWidth - 248 - 40 - 360));
+}
+
+function currentDocsWidth() {
+  const panel = $('chatDocs');
+  return panel ? panel.getBoundingClientRect().width : docsPreferred;
+}
+
+// applyDocsWidth 不传参数时按记住的宽度重算；传入像素时更新用户选择。
+function applyDocsWidth(width) {
+  const panel = $('chatDocs');
+  if (!panel) return;
+  if (Number.isFinite(width) && width > 0) {
+    docsPreferred = Math.max(DOCS_MIN_WIDTH, Math.min(DOCS_MAX_WIDTH, width));
+  }
+  const max = docsMaxWidth();
+  const applied = Math.round(Math.max(DOCS_MIN_WIDTH, Math.min(max, docsPreferred)));
+  panel.style.width = `${applied}px`;
+  panel.style.minWidth = `${DOCS_MIN_WIDTH}px`;
+  panel.style.maxWidth = `${max}px`;
+  const handle = $('docsResizer');
+  if (handle) {
+    handle.setAttribute('aria-valuemin', String(DOCS_MIN_WIDTH));
+    handle.setAttribute('aria-valuemax', String(Math.round(max)));
+    handle.setAttribute('aria-valuenow', String(applied));
+  }
+}
+
+function bindDocsResizer() {
+  const handle = $('docsResizer');
+  if (!handle) return;
+  let drag = null;
+  let fitTimer = 0;
+  // 拖动时终端列宽在变，隔一小段时间重新 fit 一次，别每一像素都发 resize。
+  const fitSoon = () => {
+    if (fitTimer) return;
+    fitTimer = setTimeout(() => {
+      fitTimer = 0;
+      fitActive();
+    }, 120);
+  };
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || $('chatDocs').hidden) return;
+    event.preventDefault();
+    drag = { startX: event.clientX, startWidth: currentDocsWidth() };
+    handle.classList.add('dragging');
+    document.body.classList.add('resizing-docs');
+    handle.setPointerCapture(event.pointerId);
+  });
+  handle.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    applyDocsWidth(drag.startWidth - (event.clientX - drag.startX));
+    fitSoon();
+  });
+  const finish = (event) => {
+    if (!drag) return;
+    drag = null;
+    if (fitTimer) {
+      clearTimeout(fitTimer);
+      fitTimer = 0;
+    }
+    handle.classList.remove('dragging');
+    document.body.classList.remove('resizing-docs');
+    if (event.pointerId !== undefined && handle.hasPointerCapture(event.pointerId)) {
+      handle.releasePointerCapture(event.pointerId);
+    }
+    saveDocsWidth();
+    fitActive();
+  };
+  handle.addEventListener('pointerup', finish);
+  handle.addEventListener('pointercancel', finish);
+  handle.addEventListener('dblclick', () => {
+    applyDocsWidth(DOCS_DEFAULT_WIDTH);
+    saveDocsWidth();
+    fitActive();
+  });
+  handle.addEventListener('keydown', (event) => {
+    const step = event.shiftKey ? 48 : 16;
+    let next = 0;
+    if (event.key === 'ArrowLeft') next = currentDocsWidth() + step;
+    else if (event.key === 'ArrowRight') next = currentDocsWidth() - step;
+    else if (event.key === 'Home') next = DOCS_MIN_WIDTH;
+    else if (event.key === 'End') next = docsMaxWidth();
+    else return;
+    event.preventDefault();
+    applyDocsWidth(next);
+    saveDocsWidth();
+    fitActive();
+  });
+}
+
+bindDocsResizer();
+
+// openProjectChat 进入某个项目的对话页。
+// 默认先给选择页，不自动拉起终端；只有明确点了某个已有终端才直接打开它。
 async function openProjectChat(project, focusSession) {
   if (!project) return;
   await selectProject(project);
@@ -3219,21 +3422,137 @@ async function openProjectChat(project, focusSession) {
   // 顺带刷一下这个项目的 GitHub / AtomGit 入口状态。
   loadProjectRepos(project.path).catch(() => {});
   state.view = 'chat';
-  let existing = focusSession || [...sessions.values()].find(
-    (item) => String(item.title || '').startsWith('项目对话') && isUnder(item.cwd, project.path),
-  );
-  if (existing && !sessions.has(existing.id)) {
-    const list = await api.sessions().catch(() => []);
-    const info = list.find((item) => item.id === existing.id);
-    if (info) attachSession(info, false);
-    existing = sessions.get(existing.id) || null;
-  }
-  if (typeof applyView === 'function') applyView();
-  if (existing) {
-    setActive(existing.id);
+  if (focusSession) {
+    await openChatSession(focusSession);
     return;
   }
-  await startProjectChat();
+  showChatChooser();
+}
+
+// showChatChooser 回到「选终端」页：断开当前终端的流，右侧资料照常显示。
+function showChatChooser() {
+  chatState.chooser = true;
+  chatState.starting = false;
+  state.view = 'chat';
+  // 清掉活动终端，避免后台继续给看不到的终端推流、轮询上下文。
+  activeId = '';
+  renderTermBar();
+  chatState.chooserSig = '';
+  renderChatChooser();
+  if (typeof applyView === 'function') applyView();
+  else {
+    renderRail();
+    syncStreams();
+  }
+}
+
+// openChatSession 打开一个已有的项目对话终端。
+async function openChatSession(session) {
+  if (!session) return;
+  let target = session;
+  if (!sessions.has(target.id)) {
+    const list = await api.sessions().catch(() => []);
+    const info = list.find((item) => item.id === target.id);
+    if (!info) {
+      boardToast?.('这个终端已经不在了');
+      showChatChooser();
+      return;
+    }
+    attachSession(info, false);
+    target = sessions.get(info.id) || target;
+  }
+  chatState.chooser = false;
+  chatState.starting = false;
+  state.view = 'chat';
+  if (typeof applyView === 'function') applyView();
+  setActive(target.id);
+}
+
+// renderChatChooser 绘制「继续已有对话 + 用 CLI 开新对话」。
+function renderChatChooser(force = false) {
+  if (!chatState.chooser) return;
+  const project = state.projects.find((p) => isUnder(state.active, p.path) || isUnder(p.path, state.active)) || null;
+  const root = state.active;
+  const list = [...sessions.values()]
+    .filter((item) => isChatSession(item) && isUnder(item.cwd, root))
+    .sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1));
+  const clis = chatCliList();
+  const signature = [
+    root,
+    chatState.starting ? '1' : '0',
+    chatState.prefAgent,
+    ...list.map((item) => `${item.id}:${item.state}`),
+    ...clis.map((cli) => cli.id),
+  ].join('|');
+  if (!force && signature === chatState.chooserSig) return;
+  chatState.chooserSig = signature;
+
+  $('chooserTitle').textContent = project ? `选择「${project.name}」的对话终端` : '选择一个对话终端';
+  $('chooserSub').textContent = '继续已有对话，或用某个 CLI 开一个新的。默认不会自动打开终端。';
+
+  const existing = $('chooserExisting');
+  const sessionsBox = $('chooserSessions');
+  existing.hidden = !list.length;
+  sessionsBox.innerHTML = '';
+  for (const session of list) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chooser-session';
+    btn.innerHTML = `
+      <span class="chooser-session-ava"></span>
+      <span class="chooser-session-main">
+        <span class="chooser-session-title"></span>
+        <span class="chooser-session-meta"></span>
+      </span>
+      <span class="chooser-session-go">打开</span>`;
+    btn.querySelector('.chooser-session-ava').innerHTML = sessionAvatarHTML(session, 26);
+    btn.querySelector('.chooser-session-title').textContent = session.title;
+    const agentName = agentNameOf(sessionAgentId(session)) || '终端';
+    const stateText = session.state === 'running' ? '运行中' : '已退出';
+    btn.querySelector('.chooser-session-meta').textContent = `${agentName} · ${stateText} · ${session.cwd}`;
+    btn.disabled = chatState.starting;
+    btn.addEventListener('click', () => openChatSession(session));
+    sessionsBox.appendChild(btn);
+  }
+
+  const clisBox = $('chooserClis');
+  clisBox.innerHTML = '';
+  if (!clis.length) {
+    const empty = document.createElement('div');
+    empty.className = 'chooser-empty';
+    empty.textContent = '还没有可用的 CLI。先到「设置 → 终端 CLI」安装或指定路径。';
+    clisBox.appendChild(empty);
+  }
+  for (const cli of clis) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cli-btn chooser-cli';
+    btn.innerHTML = '<span></span><small></small><em></em>';
+    btn.querySelector('span').textContent = cli.label || cli.id;
+    btn.querySelector('small').textContent = cli.path || '';
+    btn.querySelector('em').textContent = cli.id === chatState.prefAgent ? '上次使用' : '';
+    btn.title = `用 ${cli.label || cli.id} 开一个项目对话`;
+    btn.disabled = chatState.starting;
+    btn.addEventListener('click', () => startProjectChatWith(cli.id));
+    clisBox.appendChild(btn);
+  }
+
+  const hint = $('chooserHint');
+  hint.classList.toggle('busy', chatState.starting);
+  hint.textContent = chatState.starting
+    ? '正在启动终端…'
+    : '同一款 CLI 会沿用上次的启动模式；打开后可在顶部切换。全屏 CLI 里滚轮可翻页。';
+}
+
+// startProjectChatWith 用选择页点中的 CLI 开一段全新对话。
+async function startProjectChatWith(agent) {
+  if (chatState.starting) return;
+  if (chatState.agent !== agent) {
+    chatState.agent = agent;
+    chatState.mode = ''; // 换 CLI 时让 daemon 用这款 CLI 的默认启动模式
+  }
+  renderChatBar();
+  await startProjectChat(true);
 }
 
 async function startProjectChat(fresh = false) {
@@ -3241,6 +3560,9 @@ async function startProjectChat(fresh = false) {
     boardToast?.('先选择一个项目');
     return;
   }
+  if (chatState.starting) return;
+  chatState.starting = true;
+  renderChatChooser();
   const btn = $('chatNew');
   if (btn) btn.disabled = true;
   try {
@@ -3260,15 +3582,20 @@ async function startProjectChat(fresh = false) {
     if (result?.session) {
       chatState.agent = result.agent || chatState.agent;
       chatState.mode = result.mode || chatState.mode;
+      chatState.prefAgent = result.agent || chatState.prefAgent;
+      // 先退出选择态并让终端容器可见，再挂会话：xterm / WebGL 在有尺寸的容器里初始化。
+      chatState.chooser = false;
       renderChatBar();
       state.view = 'chat';
-      attachSession(result.session);
       if (typeof applyView === 'function') applyView();
+      attachSession(result.session);
       if (result.resumed) boardToast?.('已接着上次的对话继续');
     }
   } catch (error) {
     alert(`打开项目对话失败：${error.message || error}`);
   } finally {
+    chatState.starting = false;
+    if (chatState.chooser) renderChatChooser();
     if (btn) btn.disabled = false;
   }
 }
@@ -3563,7 +3890,10 @@ if (hasShell) {
 }
 
 function streamSession(session) {
-  const source = new EventSource(`/api/v1/sessions/${encodeURIComponent(session.id)}/stream`);
+  // 把已经收到的字节数和会话代次带上：服务端只补差量；代次变了（id 被复用）会要求全量重放。
+  const query = new URLSearchParams({ since: String(session.received || 0) });
+  if (session.gen) query.set('gen', String(session.gen));
+  const source = new EventSource(`/api/v1/sessions/${encodeURIComponent(session.id)}/stream?${query}`);
   source.onmessage = (event) => {
     let payload;
     try { payload = JSON.parse(event.data); } catch { return; }
@@ -3571,12 +3901,22 @@ function streamSession(session) {
       const binary = atob(payload.data || '');
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-      session.term.write(bytes);
+      if (payload.reset) {
+        session.term.reset();
+        session.received = 0;
+      }
+      if (payload.gen) session.gen = payload.gen;
+      if (bytes.length) {
+        session.term.write(bytes);
+        session.received += bytes.length;
+      }
       return;
     }
     if (payload.type === 'exit') {
+      const wasRunning = session.state === 'running';
       session.state = payload.exitCode === 0 ? 'exited' : 'error';
-      session.term.write(`\r\n\x1b[2m[进程已退出，code=${payload.exitCode}]\x1b[0m\r\n`);
+      // 重开一个已经退出的终端时，不要再追加一条退出提示。
+      if (wasRunning) session.term.write(`\r\n\x1b[2m[进程已退出，code=${payload.exitCode}]\x1b[0m\r\n`);
       source.close();
       if (session.source === source) session.source = null;
       renderRail();
@@ -3596,7 +3936,11 @@ function streamSession(session) {
 shellApi?.onNewSession?.(() => openModal());
 shellApi?.onCloseSession?.(() => { if (activeId) { api.kill(activeId); removeSession(activeId); } });
 
-window.addEventListener('resize', () => requestAnimationFrame(fitActive));
+window.addEventListener('resize', () => requestAnimationFrame(() => {
+  // 窗口变窄时资料面板跟着收，变宽时恢复用户拖出来的宽度。
+  if (typeof applyDocsWidth === 'function') applyDocsWidth();
+  fitActive();
+}));
 
 // —— 启动 ——
 (async function init() {

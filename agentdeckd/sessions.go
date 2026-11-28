@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,8 @@ type Event struct {
 	Type     string `json:"type"`
 	Data     string `json:"data,omitempty"`
 	ExitCode int    `json:"exitCode,omitempty"`
+	Reset    bool   `json:"reset,omitempty"` // 这条 data 是新会话的完整历史，前端要先清屏
+	Gen      int64  `json:"gen,omitempty"`   // 会话代次（启动毫秒时间戳），用来识别 id 被复用
 }
 
 // Session 是一个 PTY 会话。
@@ -43,6 +47,7 @@ type Session struct {
 	mu       sync.Mutex
 	subs     map[chan Event]struct{}
 	buffer   []byte
+	totalOut int64 // 从会话启动到现在的累计输出字节数，断线重连时用来只补差量
 	lastOut  time.Time
 	state    string
 	exitCode int
@@ -53,11 +58,21 @@ type Session struct {
 const maxBuffer = 256 * 1024
 
 // appendBuffer 记录输出，方便晚订阅的前端补齐历史。
+// 超过上限时从尾部保留，并尽量把起点挪到完整的 ANSI 序列上，避免重放时把半截转义当文字。
 func (s *Session) appendBuffer(chunk []byte) {
 	s.mu.Lock()
 	s.buffer = append(s.buffer, chunk...)
+	s.totalOut += int64(len(chunk))
 	if len(s.buffer) > maxBuffer {
-		s.buffer = s.buffer[len(s.buffer)-maxBuffer:]
+		cut := len(s.buffer) - maxBuffer
+		window := s.buffer[cut:]
+		if len(window) > 4096 {
+			window = window[:4096]
+		}
+		if idx := bytes.IndexByte(window, 0x1b); idx >= 0 {
+			cut += idx
+		}
+		s.buffer = s.buffer[cut:]
 	}
 	s.lastOut = time.Now()
 	s.mu.Unlock()
@@ -126,20 +141,24 @@ func (s *Session) PlainText(max int) string {
 
 // SessionSnapshot 是给前端列表用的只读视图。
 type SessionSnapshot struct {
-	ID       string `json:"id"`
-	Label    string `json:"label"`
-	Title    string `json:"title,omitempty"` // 流水线会话的「任务 · 阶段」标记
-	Agent    string `json:"agent,omitempty"` // 会话使用的 CLI id，界面用来画品牌头像
-	Cwd      string `json:"cwd"`
-	State    string `json:"state"`
-	ExitCode int    `json:"exitCode"`
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Title     string `json:"title,omitempty"` // 流水线会话的「任务 · 阶段」标记
+	Agent     string `json:"agent,omitempty"` // 会话使用的 CLI id，界面用来画品牌头像
+	Cwd       string `json:"cwd"`
+	State     string `json:"state"`
+	ExitCode  int    `json:"exitCode"`
+	StartedAt int64  `json:"startedAt,omitempty"` // 启动毫秒时间戳；id 被复用时前端靠它重新要全量历史
 }
 
 // Snapshot 返回给前端列表用的只读视图。
 func (s *Session) Snapshot() SessionSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SessionSnapshot{ID: s.ID, Label: s.Label, Title: s.title, Agent: s.agent, Cwd: s.Cwd, State: s.state, ExitCode: s.exitCode}
+	return SessionSnapshot{
+		ID: s.ID, Label: s.Label, Title: s.title, Agent: s.agent, Cwd: s.Cwd,
+		State: s.state, ExitCode: s.exitCode, StartedAt: s.Started.UnixMilli(),
+	}
 }
 
 // SetAgent 记录会话使用的 CLI id，供界面显示品牌头像。
@@ -194,14 +213,27 @@ func (s *Session) broadcast(event Event) {
 }
 
 // subscribeWithHistory 原子地注册订阅并取回历史，避免重复或漏帧。
-func (s *Session) subscribeWithHistory() ([]byte, chan Event) {
+// since 是前端已经收到的字节数，只补之后的差量；since 太旧或会话代次不匹配时整段重放。
+func (s *Session) subscribeWithHistory(since, gen int64) ([]byte, bool, chan Event) {
 	ch := make(chan Event, 256)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	history := make([]byte, len(s.buffer))
-	copy(history, s.buffer)
+	start := s.totalOut - int64(len(s.buffer))
+	// daemon 重启后会话 id 可能被复用；代次对不上就把旧进度作废。
+	if gen != 0 && gen != s.Started.UnixMilli() {
+		since = 0
+	}
+	var history []byte
+	reset := false
+	switch {
+	case since <= 0 || since > s.totalOut || since < start:
+		history = append([]byte(nil), s.buffer...)
+		reset = true
+	case since < s.totalOut:
+		history = append([]byte(nil), s.buffer[since-start:]...)
+	}
 	s.subs[ch] = struct{}{}
-	return history, ch
+	return history, reset, ch
 }
 
 func (s *Session) unsubscribe(ch chan Event) {
@@ -270,6 +302,7 @@ func (m *SessionManager) Usage() []sessionUsage {
 	m.mu.Unlock()
 
 	out := make([]sessionUsage, 0, len(items))
+	runningPIDs := make([]int, 0, len(items))
 	for _, s := range items {
 		s.mu.Lock()
 		usage := sessionUsage{
@@ -284,9 +317,16 @@ func (m *SessionManager) Usage() []sessionUsage {
 		}
 		s.mu.Unlock()
 		if usage.State == "running" {
-			usage.Mem = processTreeMem(usage.PID)
+			runningPIDs = append(runningPIDs, usage.PID)
 		}
 		out = append(out, usage)
+	}
+	// 一次扫完进程表再算各会话的进程树。以前每个会话各扫一遍，4 个终端就是 4 次全表遍历。
+	mem := processTreeMems(runningPIDs)
+	for i := range out {
+		if out[i].State == "running" {
+			out[i].Mem = mem[out[i].PID]
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Mem != out[j].Mem {
@@ -433,12 +473,20 @@ func (m *SessionManager) Stream(w http.ResponseWriter, r *http.Request, id strin
 	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
-	history, ch := session.subscribeWithHistory()
+	query := r.URL.Query()
+	since, _ := strconv.ParseInt(query.Get("since"), 10, 64)
+	gen, _ := strconv.ParseInt(query.Get("gen"), 10, 64)
+	history, reset, ch := session.subscribeWithHistory(since, gen)
 	defer session.unsubscribe(ch)
 
-	// 先补历史，晚订阅也不丢输出。
-	if len(history) > 0 {
-		writeSSE(w, Event{Type: "data", Data: base64.StdEncoding.EncodeToString(history)})
+	// 先补历史，晚订阅也不丢输出；reset 表示前端要先清屏再写。
+	if len(history) > 0 || reset {
+		writeSSE(w, Event{
+			Type:  "data",
+			Data:  base64.StdEncoding.EncodeToString(history),
+			Reset: reset,
+			Gen:   session.Started.UnixMilli(),
+		})
 		flusher.Flush()
 	}
 	if snapshot := session.Snapshot(); snapshot.State != "running" {

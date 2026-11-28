@@ -289,6 +289,37 @@
 }
 /* —— 右侧资料面板（项目对话页）：同一个面板里翻「列表 ↔ 预览」 —— */
 .panel-docs { width: 420px; min-width: 340px; max-width: 560px; }
+
+/* 资料面板左侧拖拽条：左右拖动调整宽度，双击恢复默认 */
+.panel-resizer {
+  flex: none;
+  width: 8px;
+  margin: 10px 0;
+  border-radius: 99px;
+  cursor: col-resize;
+  touch-action: none;
+  position: relative;
+  outline: none;
+}
+.panel-resizer[hidden] { display: none; }
+.panel-resizer::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 2px;
+  height: 48px;
+  margin-top: -24px;
+  border-radius: 99px;
+  background: var(--line-2);
+  opacity: .45;
+  transition: opacity .12s, background .12s;
+}
+.panel-resizer:hover::before,
+.panel-resizer.dragging::before,
+.panel-resizer:focus-visible::before { opacity: 1; background: var(--accent); }
+body.resizing-docs { cursor: col-resize; user-select: none; }
+body.resizing-docs * { cursor: col-resize !important; }
 .docs-filterbar {
   flex: none;
   padding: 8px 10px;

@@ -158,7 +158,7 @@ CLI 列表顶部有两个版本操作：
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/v1/health` | 探活 `{status,version,repo,platform,auth,sessions}`；`auth=true` 表示要令牌 |
-| GET | `/api/v1/sysinfo` | 顶栏资源小插件：`{os,at,mem{total,used,available,percent},disk{path,total,used,free,percent},self,total,sessions[]{id,title,label,agent,cwd,state,pid,mem,uptime}}`，内存单位字节、时长单位秒 |
+| GET | `/api/v1/sysinfo` | 顶栏资源小插件：`{os,at,mem{total,used,available,percent},disk{path,total,used,free,percent},self,total,sessions[]{id,title,label,agent,cwd,state,pid,mem,uptime}}`，内存单位字节、时长单位秒；默认不带 `sessions`/`total`，加 `?detail=1` 才逐会话扫进程树统计，资源明细面板打开时才用 |
 | GET | `/api/v1/update/check?force=1` | 最新正式版 `{current,latest,available,url,notes,assets[]}`，`force=1` 跳过缓存 |
 | GET | `/api/v1/projects` | 项目列表 + 当前项目 |
 | POST | `/api/v1/projects` | 添加项目 `{path}` |
@@ -200,7 +200,7 @@ CLI 列表顶部有两个版本操作：
 | POST | `/api/v1/sessions/{id}/input` | 写入输入 `{data}` |
 | POST | `/api/v1/sessions/{id}/resize?cols=&rows=` | 改尺寸 |
 | DELETE | `/api/v1/sessions/{id}` | 关闭会话 |
-| GET | `/api/v1/sessions/{id}/stream` | SSE，`data` 为 base64 字节，`exit` 为退出 |
+| GET | `/api/v1/sessions/{id}/stream` | SSE：`data` 为 base64 字节，`exit` 为退出；带 `?since=<已收字节>&gen=<会话启动毫秒>` 时只补增量，`gen` 不一致（daemon 重启 / 会话重开）或 `since` 已滚出缓冲会回 `reset=true` 并重放整段 |
 | GET | `/api/v1/sessions/{id}/tail?max=` | 最近的纯文本输出（去掉 ANSI），看板卡片实时预览用 |
 | GET | `/api/v1/sessions/{id}/context` | 该终端的上下文占用 `{known,used,limit,percent,model,source,estimated}`；`known=false` 表示取不到 |
 | GET | `/api/v1/auth/status` | 鉴权状态 `{enabled,authenticated}` |
@@ -330,8 +330,8 @@ CLI 表现一致。
 
 添加一个项目后，左栏这个项目下面固定有两块，互不干扰：
 
-- **项目对话**：只读对话页，右侧固定是项目资料面板（列表 ↔ 预览两层，返回键回列表）。
-  点项目名（不是三角）也是进这里。
+- **项目对话**：只读对话页，右侧是可拖宽的项目资料面板（列表 ↔ 预览两层，返回键回列表）。
+  点「项目对话」先进选择页，不自动开终端。点项目名（不是三角）也是进这里。
 - **SOP 开发**：终端 + 工作流。只有当前项目会展开它的终端列表和工作流任务；
   主区顶部两个页签在「终端」和「工作流」之间切换，终端页右侧是工作流面板。
 
@@ -355,12 +355,20 @@ CLI 表现一致。
 - 扫描跳过 `.git`、`node_modules`、`venv`、`.next`、`dist`、`target` 等重目录；
   Git 命令统一加 `-c i18n.logOutputEncoding=UTF-8 -c core.quotepath=false`，
   中文提交信息和中文文件名不会变成乱码或八进制转义
+- 面板宽度可以左右拖：拖动终端和资料面板之间的竖条，或聚焦后按 `←` / `→`
+  （Shift 加大步长，Home / End 到最小 / 最大），双击竖条恢复默认 420px。
+  宽度记在 `localStorage` 的 `agentdeck.docsWidth`，最小 300px、最大 1100px，
+  并且给终端留够位置；拖动结束和窗口缩放时终端会重新 fit
 
 接口只有两个（见上表），都要求 `root` / `path` 落在已登记项目内，越界直接 400。
 
 ## 项目对话
 
-在项目根目录直接开一个 CLI 终端。第一次打开某个项目的对话终端时会先问「要不要发现状提示词」：
+点左栏「项目对话」先到选择页，不会直接拉进程：上面是该项目已有的对话终端（运行中 / 已退出），
+下面是可用的 CLI 卡片（带「上次使用」标记）；点已有对话回到原终端，点 CLI 卡片才新开一个。
+默认不发提醒、不开终端，避免没想聊天也占一个 PTY。
+
+第一次开某个项目的对话终端时会先问「要不要发现状提示词」：
 
 - 选「发送并开始」才会把 `project_chat.go` 里的 `projectChatPrompt` 发进去（先读 `artifacts/` 的
   `workflow-state.json`、README/docs 的功能清单、git 最近提交，汇报进度和功能树，并要求先不改代码）；
@@ -368,15 +376,20 @@ CLI 表现一致。
 - 默认勾选「记住这个选择，以后不再询问」，选择按项目存进 `chatPrefs`，之后打开不再弹窗；
   想重新问一遍：设置 → 工作流 → 「项目对话提示词 → 重新询问」（清掉所有项目记住的选择）
 - 用哪款 CLI、哪种启动模式：对话页顶部两个下拉（CLI / 启动模式），改完立即落盘，
-  点「新对话」按新配置起一个；已有对话时再点左栏「项目对话」直接切回原来那个终端
+  点「新对话」按新配置起一个；选择页点已有对话回到原终端，点 CLI 卡片则按该 CLI 新开一段
 - 选择优先级：本次指定 > 该项目保存的偏好 > 该项目 TASK-01 配的 CLI > Claude Code >
   第一个可用的；某款 CLI 在设置里手填过参数时以手填为准，启动模式不再覆盖
 - 位置参数型 CLI（`agents.json` 的 `prompt: positional`）把提示词直接带进命令行，
   其余等 TUI 起来后再注入
 - 只读：不写 `artifacts/`、不动 `workflow-state.json`、不参与流水线调度
-- 性能：只有当前显示的终端订阅输出流，切走的会话会断开 SSE（进程照常跑），切回来时重放最近
-  256KB 缓冲；xterm 也在第一次点开时才创建。远程访问时不要再指望后台终端实时刷新
-- 轮询：项目 / 工作流 8 秒一次且并行请求，对话上下文 10 秒一次，看板 5 秒一次；页面隐藏时跳过
+- 性能：只有当前显示的终端订阅输出流，切走的会话会断开 SSE（进程照常跑）；切回来带
+  `since` / `gen` 只补增量，不再整段重放，输出缓冲按转义序列边界裁剪，不会从半个
+  ANSI 序列开始；xterm 也在第一次点开时才创建。有 WebGL 时用 WebGL 渲染器，
+  远程桌面 / 无 WebGL 自动回退 DOM
+- 滚轮：全屏 TUI（alternate buffer，如 Claude Code）没有回滚区，滚轮在终端上映射成
+  PageUp / PageDown（`\x1b[5~` / `\x1b[6~`），按 Shift / Ctrl / Cmd 滚动时交还浏览器
+- 轮询：项目 / 工作流 8 秒一次且并行请求，对话上下文 10 秒一次，看板 5 秒一次；页面隐藏或
+  停在选择页时跳过
 - 会话标题是「项目对话 · <项目名>」，不出现在 SOP 开发的终端列表里，避免重复入口
 - 对话能跨更新续上：Claude Code 的对话写在 `~/.claude/projects/<项目>/<id>.jsonl`，daemon 启动对话后
   把 id 记进 `chatPrefs[项目].resumeId`；更新/重启后再次打开项目对话会用 `--resume <id>` 接着聊
@@ -401,9 +414,11 @@ CLI 表现一致。
 每个终端会话的内存与已运行时长，右侧「关闭」按钮直接结束该会话。
 
 - 会话内存按 PTY 根进程的整棵进程树累计（Windows 走 Toolhelp32 + `GetProcessMemoryInfo`，
-  Linux 读 `/proc/<pid>/statm` 与 `stat`），所以 `claude` 拉起的子进程也算在内
-- `GET /api/v1/sysinfo` 增补字段：`self`（服务自身）、`total`（服务 + 终端合计）、
-  `sessions[]{id,title,label,agent,cwd,state,pid,mem,uptime}`，按内存从大到小
+  Linux 读 `/proc/<pid>/statm` 与 `stat`），所以 `claude` 拉起的子进程也算在内；
+  一次快照批量算完所有会话，不再每个会话各扫一遍进程表
+- 这些字段只在 `GET /api/v1/sysinfo?detail=1` 下返回：`self`（服务自身）、`total`（服务 + 终端合计）、
+  `sessions[]{id,title,label,agent,cwd,state,pid,mem,uptime}`，按内存从大到小；
+  小插件本身用不带 `detail` 的请求，只取整机数据，省掉每 10 秒的进程表扫描
 - 只统计 AgentDeck 自己拉起的终端；机器上其它程序不在列表里，也关不了
 - 面板轮询只在数值变化时重建列表，避免点击时按钮被换掉
 

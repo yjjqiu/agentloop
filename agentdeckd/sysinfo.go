@@ -74,9 +74,14 @@ func collectSysSnapshot(dataDir string) sysSnapshot {
 }
 
 // sysSnapshot 在整机数据上补上 AgentDeck 自己的终端明细。
+// detail=false 时只返回整机与自身内存；终端明细要扫进程表，只在资源面板打开时才用。
 // Self 只算服务进程本身，Total 才是服务 + 所有会话。
-func (a *App) sysSnapshot() sysSnapshot {
+func (a *App) sysSnapshot(detail bool) sysSnapshot {
 	snap := collectSysSnapshot(a.dataDir)
+	if !detail {
+		snap.Total = snap.Self
+		return snap
+	}
 	snap.Sessions = a.sessions.Usage()
 	snap.Total = snap.Self
 	for _, usage := range snap.Sessions {

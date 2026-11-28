@@ -101,17 +101,18 @@ func readPPID(pid int) int {
 	return ppid
 }
 
-// processTreeMem 返回 pid 及其全部子孙进程的常驻内存合计。
-func processTreeMem(pid int) uint64 {
-	if pid <= 0 {
-		return 0
-	}
+// procTable 是一次 /proc 扫描的结果：父子关系 + 每个进程的常驻内存。
+type procTable struct {
+	children map[int][]int
+	rss      map[int]uint64
+}
+
+func readProcTable() procTable {
+	table := procTable{children: map[int][]int{}, rss: map[int]uint64{}}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return processMem(pid)
+		return table
 	}
-	children := make(map[int][]int, len(entries))
-	rss := make(map[int]uint64, len(entries))
 	for _, entry := range entries {
 		proc, err := strconv.Atoi(entry.Name())
 		if err != nil {
@@ -121,10 +122,17 @@ func processTreeMem(pid int) uint64 {
 		if ppid <= 0 {
 			continue
 		}
-		children[ppid] = append(children[ppid], proc)
-		rss[proc] = processMem(proc)
+		table.children[ppid] = append(table.children[ppid], proc)
+		table.rss[proc] = processMem(proc)
 	}
+	return table
+}
 
+// treeMem 返回 pid 及其全部子孙进程的常驻内存合计。
+func (t procTable) treeMem(pid int) uint64 {
+	if pid <= 0 {
+		return 0
+	}
 	total := uint64(0)
 	seen := make(map[int]bool, 16)
 	queue := []int{pid}
@@ -135,12 +143,33 @@ func processTreeMem(pid int) uint64 {
 			continue
 		}
 		seen[cur] = true
-		total += rss[cur]
-		queue = append(queue, children[cur]...)
+		total += t.rss[cur]
+		queue = append(queue, t.children[cur]...)
 	}
 	// 根进程可能是刚 fork 出来、stat 还没读到父进程号的情况，兜底补一次。
 	if total == 0 {
 		total = processMem(pid)
 	}
 	return total
+}
+
+// processTreeMem 返回 pid 及其全部子孙进程的常驻内存合计。
+func processTreeMem(pid int) uint64 {
+	if pid <= 0 {
+		return 0
+	}
+	return readProcTable().treeMem(pid)
+}
+
+// processTreeMems 一次扫表算出多个终端的进程树内存，避免每个会话各扫一遍 /proc。
+func processTreeMems(pids []int) map[int]uint64 {
+	out := make(map[int]uint64, len(pids))
+	if len(pids) == 0 {
+		return out
+	}
+	table := readProcTable()
+	for _, pid := range pids {
+		out[pid] = table.treeMem(pid)
+	}
+	return out
 }

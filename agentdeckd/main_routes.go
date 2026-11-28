@@ -40,7 +40,9 @@ func (a *App) registerSystemRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("GET /api/v1/sysinfo", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, a.sysSnapshot())
+		// detail=1 才扫进程表算每个终端的占用；顶栏小插件平时不需要。
+		detail := r.URL.Query().Get("detail") == "1"
+		writeJSON(w, http.StatusOK, a.sysSnapshot(detail))
 	})
 
 	mux.HandleFunc("GET /api/v1/update/check", func(w http.ResponseWriter, r *http.Request) {

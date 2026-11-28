@@ -144,6 +144,26 @@ func processTreeMem(pid int) uint64 {
 		return 0
 	}
 	procs := snapshotProcesses()
+	return treeMemFrom(procs, pid)
+}
+
+// processTreeMems 一次取进程快照算出多个终端的进程树内存，避免每个会话各扫一遍。
+func processTreeMems(pids []int) map[int]uint64 {
+	out := make(map[int]uint64, len(pids))
+	if len(pids) == 0 {
+		return out
+	}
+	procs := snapshotProcesses()
+	for _, pid := range pids {
+		if pid > 0 {
+			out[pid] = treeMemFrom(procs, pid)
+		}
+	}
+	return out
+}
+
+// treeMemFrom 在已有进程快照上求 pid 的进程树内存。
+func treeMemFrom(procs map[int]procInfo, pid int) uint64 {
 	children := make(map[int][]int, len(procs))
 	for child, info := range procs {
 		children[info.ppid] = append(children[info.ppid], child)

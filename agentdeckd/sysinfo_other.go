@@ -10,3 +10,11 @@ func readDiskInfo(path string) (total, free uint64) { return 0, 0 }
 func processMem(pid int) uint64 { return 0 }
 
 func processTreeMem(pid int) uint64 { return 0 }
+
+func processTreeMems(pids []int) map[int]uint64 {
+	out := make(map[int]uint64, len(pids))
+	for _, pid := range pids {
+		out[pid] = 0
+	}
+	return out
+}

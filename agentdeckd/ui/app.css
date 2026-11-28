@@ -2322,6 +2322,122 @@ a.btn { text-decoration: none; }
 }
 .chat-repo.on .repo-logo.atomgit { background: rgba(var(--accent-rgb), .14); color: var(--accent); }
 
+/* 项目对话选择页：点项目对话先选终端，不自动拉起 CLI */
+.term-card.choosing .chat-bar,
+.term-card.choosing .term-bar,
+.term-card.choosing .terminal-wrap { display: none; }
+.chat-chooser {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 28px clamp(16px, 4vw, 44px) 40px;
+}
+.chat-chooser[hidden] { display: none; }
+.chooser-head { max-width: 820px; margin: 0 auto 22px; }
+.chooser-eyebrow {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.chooser-head h2 {
+  margin: 8px 0 6px;
+  font-size: 22px;
+  letter-spacing: -.02em;
+  color: var(--text);
+}
+.chooser-head p {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.chooser-body {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.chooser-group h3 {
+  margin: 0 0 10px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.chooser-list { display: flex; flex-direction: column; gap: 8px; }
+.chooser-session {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .12s, background .12s, transform .12s;
+}
+.chooser-session:hover {
+  border-color: rgba(var(--accent-rgb), .42);
+  background: var(--surface-2);
+  transform: translateY(-1px);
+}
+.chooser-session-ava { flex: none; display: inline-flex; }
+.chooser-session-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.chooser-session-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chooser-session-meta {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chooser-session-go { flex: none; font-size: 11px; color: var(--accent); }
+.chooser-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 9px;
+}
+.chooser-cli em {
+  font-style: normal;
+  font-size: 9.5px;
+  color: var(--accent);
+  letter-spacing: .02em;
+}
+.chooser-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-faint);
+}
+.chooser-hint.busy { color: var(--accent); }
+.chooser-empty {
+  grid-column: 1 / -1;
+  padding: 16px;
+  border: 1px dashed var(--line-2);
+  border-radius: 10px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+@media (max-width: 900px) {
+  .chat-chooser { padding: 20px 14px 30px; }
+  .chooser-head h2 { font-size: 19px; }
+  .chooser-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+}
+
 /* 项目对话：首次打开时问要不要发现状提示词 */
 .chat-prompt-text {
   margin: 0 0 12px;
