@@ -192,21 +192,29 @@ func extraBinDirs() []string {
 	return dirs
 }
 
-// npmGlobalRoot 返回 Windows 上 npm 全局 node_modules 目录。
-func npmGlobalRoot() string {
+// npmGlobalRoots 返回 Windows 上所有存在的 npm 全局 node_modules 目录。
+// NPM_CONFIG_PREFIX（自定义 prefix / 便携版 Node）优先，其余是默认前缀。
+func npmGlobalRoots() []string {
+	var candidates []string
+	if prefix := strings.TrimSpace(os.Getenv("NPM_CONFIG_PREFIX")); prefix != "" {
+		candidates = append(candidates, filepath.Join(prefix, "node_modules"))
+	}
 	if appData := os.Getenv("APPDATA"); appData != "" {
-		root := filepath.Join(appData, "npm", "node_modules")
-		if info, err := os.Stat(root); err == nil && info.IsDir() {
-			return root
-		}
+		candidates = append(candidates, filepath.Join(appData, "npm", "node_modules"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		root := filepath.Join(home, "AppData", "Roaming", "npm", "node_modules")
-		if info, err := os.Stat(root); err == nil && info.IsDir() {
-			return root
-		}
+		candidates = append(candidates, filepath.Join(home, "AppData", "Roaming", "npm", "node_modules"))
 	}
-	return ""
+	return existingDirs(candidates)
+}
+
+// npmGlobalRoot 返回第一个存在的 npm 全局 node_modules 目录。
+func npmGlobalRoot() string {
+	roots := npmGlobalRoots()
+	if len(roots) == 0 {
+		return ""
+	}
+	return roots[0]
 }
 
 // npmBinDir 把 npm 全局 node_modules 目录换算成全局可执行文件目录。

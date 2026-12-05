@@ -153,6 +153,14 @@ CLI 列表顶部有两个版本操作：
   或「N 款失败：…」的汇总。已经有一个安装任务在跑时会拒绝插队，行内单款「更新」按钮保留。
   不是 npm 全局安装、也没有内置更新命令的 CLI 会跳过，按钮提示里会注明有几款需手动更新。
 
+「是不是 npm 全局安装」不只看 bin 目录：符号链接必须真的指到全局 `node_modules`，
+Windows 的 `.cmd` shim 必须引用 `node_modules` 才算。这样原生安装器放在 `~/.local/bin`
+的入口（Claude Code 的 `claude → ~/.local/share/claude/versions/x`、Codex 等）不会被误判成
+npm 包，也就不会去跑必然 `EEXIST` 的 `npm install -g`。这类 CLI 走自己的 `update` / `upgrade`
+（Claude Code、Codex、Kimi、MiMo、OpenCode、Pi），并且自更新前会把 `HOME` 对齐到二进制
+所在的 home（`<home>/.local/bin/<name> → <home>`，`.bun` / `.npm-global` 同理），避免容器里 `HOME` 指到别处时
+「更新成功但版本没变」。更新结束会打印更新前后的版本，方便确认真正生效。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |

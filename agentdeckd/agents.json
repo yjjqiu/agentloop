@@ -143,6 +143,9 @@
     "name": "Claude Code",
     "bin": "claude",
     "npm": "@anthropic-ai/claude-code",
+    "update": [
+      "update"
+    ],
     "altBins": [
       "claude.exe",
       "claude.cmd"
@@ -274,6 +277,9 @@
     "name": "Codex",
     "bin": "codex",
     "npm": "@openai/codex",
+    "update": [
+      "update"
+    ],
     "altBins": [
       "codex.cmd",
       "codex.exe"
@@ -791,6 +797,9 @@
     "name": "Kimi",
     "bin": "kimi",
     "npm": "@moonshot-ai/kimi-code",
+    "update": [
+      "upgrade"
+    ],
     "altBins": [
       "kimi.cmd",
       "kimi.exe"
@@ -888,6 +897,9 @@
     "name": "MiMo Code",
     "bin": "mimo",
     "npm": "@mimo-ai/cli",
+    "update": [
+      "upgrade"
+    ],
     "altBins": [
       "mimo.cmd",
       "mimo.exe"
@@ -982,6 +994,9 @@
     "name": "opencode",
     "bin": "opencode",
     "npm": "opencode-ai",
+    "update": [
+      "upgrade"
+    ],
     "altBins": [
       "opencode.cmd",
       "opencode.exe"

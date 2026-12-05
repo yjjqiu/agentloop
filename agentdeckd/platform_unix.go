@@ -164,29 +164,34 @@ func extraBinDirs() []string {
 	return dirs
 }
 
-// npmGlobalRoot 返回 npm 全局 node_modules 目录（取第一个存在的）。
-func npmGlobalRoot() string {
-	var roots []string
-	if prefix := os.Getenv("NPM_CONFIG_PREFIX"); prefix != "" {
-		roots = append(roots, filepath.Join(prefix, "lib", "node_modules"))
+// npmGlobalRoots 返回所有存在的 npm 全局 node_modules 目录（NPM_CONFIG_PREFIX 优先，
+// 其次 nvm / 用户级 prefix 等）。同时装过多套 Node 时只取第一个会漏判。
+func npmGlobalRoots() []string {
+	var candidates []string
+	if prefix := strings.TrimSpace(os.Getenv("NPM_CONFIG_PREFIX")); prefix != "" {
+		candidates = append(candidates, filepath.Join(prefix, "lib", "node_modules"))
 	}
-	roots = append(roots, "/usr/local/lib/node_modules", "/usr/lib/node_modules")
+	candidates = append(candidates, "/usr/local/lib/node_modules", "/usr/lib/node_modules")
 	if home, err := os.UserHomeDir(); err == nil {
-		roots = append(roots,
+		candidates = append(candidates,
 			filepath.Join(home, ".npm-global", "lib", "node_modules"),
 			filepath.Join(home, ".local", "lib", "node_modules"),
 		)
 		if matches, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "lib", "node_modules")); err == nil {
 			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
-			roots = append(roots, matches...)
+			candidates = append(candidates, matches...)
 		}
 	}
-	for _, root := range roots {
-		if info, err := os.Stat(root); err == nil && info.IsDir() {
-			return root
-		}
+	return existingDirs(candidates)
+}
+
+// npmGlobalRoot 返回第一个存在的 npm 全局 node_modules 目录。
+func npmGlobalRoot() string {
+	roots := npmGlobalRoots()
+	if len(roots) == 0 {
+		return ""
 	}
-	return ""
+	return roots[0]
 }
 
 // npmBinDir 把 npm 全局 node_modules 目录换算成全局可执行文件目录。

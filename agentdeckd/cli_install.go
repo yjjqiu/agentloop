@@ -96,10 +96,11 @@ func (c *CliInstaller) Start(id string) error {
 		}
 	}
 
-	// 自管理安装的 CLI（不在 npm 全局目录）用自带更新命令，避免 npm 更新到另一份副本。
-	self := kind == "update" && len(def.Update) > 0 && !c.versions.IsNpmManaged(exe)
-	if kind == "update" && !self && !c.versions.IsNpmManaged(exe) {
-		return fmt.Errorf("%s 不是 npm 全局安装，也没有内置更新命令，请手动更新", def.Name)
+	// 自管理安装的 CLI（不在 npm 全局包目录）用自带更新命令，避免 npm 更新到另一份副本。
+	npmOwned := kind == "update" && c.versions.IsNpmManaged(exe)
+	self := kind == "update" && !npmOwned && len(def.Update) > 0
+	if kind == "update" && !self && !npmOwned {
+		return fmt.Errorf("%s（%s）既不是 npm 全局安装，也没有内置更新命令，请手动更新", def.Name, exe)
 	}
 	npm := ""
 	if !self {
@@ -156,8 +157,19 @@ func (c *CliInstaller) run(ctx context.Context, task jobTask) {
 	} else {
 		c.log(task.id, fmt.Sprintf("%s %s（npm 全局包 %s@latest）…", verb, task.label, task.pkg))
 	}
+	// 更新前的版本，用来判断命令是否真的作用在 AgentDeck 使用的那份安装上。
+	before := ""
+	if task.kind == "update" && task.exe != "" {
+		before, _ = probeCliVersion(task.exe)
+	}
 	cmd := installCommand(ctx, task)
-	cmd.Env = append(os.Environ(), "npm_config_update_notifier=false", "NO_COLOR=1")
+	env := append(os.Environ(), "npm_config_update_notifier=false", "NO_COLOR=1")
+	if task.self {
+		// 原生安装器按 $HOME 决定装到哪里；HOME 与实际安装位置不一致时（容器里常见）
+		// 先对齐 HOME，否则会把新版本装进另一份，界面看起来“更新成功但版本没变”。
+		env = mergeEnv(env, selfUpdateEnv(task.exe)...)
+	}
+	cmd.Env = env
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -185,8 +197,58 @@ func (c *CliInstaller) run(ctx context.Context, task jobTask) {
 	}
 	// 包变了，版本缓存和 node_modules 映射都要重读。
 	c.versions.Invalidate()
+	if task.kind == "update" && before != "" {
+		if after, err := probeCliVersion(task.exe); err == nil && after != "" {
+			switch {
+			case after != before:
+				c.log(task.id, fmt.Sprintf("版本 %s → %s", before, after))
+			case after == before:
+				c.log(task.id, fmt.Sprintf("版本仍是 %s（命令成功，可能已经是最新版）", after))
+			}
+		}
+	}
 	c.log(task.id, fmt.Sprintf("%s完成，重新探测版本…", verb))
 	c.finish(task.id, true, nil)
+}
+
+// selfUpdateEnv 在自更新前对齐 HOME，让更新命令作用在 AgentDeck 实际使用的那份安装上。
+// 原生安装器把 CLI 放在 <home>/.local/bin/<name>，并按 $HOME 选择新版本目录；
+// 容器里 HOME 常被指到 /data/home，而 PATH 上是挂载进来的 /home/ubuntu/.local/bin，
+// 不覆盖 HOME 就会出现“更新成功但版本没变”（claude update 正是这种行为）。
+func selfUpdateEnv(exe string) []string {
+	home := nativeInstallHome(exe)
+	if home == "" {
+		return nil
+	}
+	if current, err := os.UserHomeDir(); err == nil && sameFsPath(home, current) {
+		return nil
+	}
+	return []string{"HOME=" + home, "USERPROFILE=" + home}
+}
+
+// mergeEnv 用 overrides 覆盖 base 里的同名变量（不区分大小写，避免出现重复 HOME）。
+func mergeEnv(base []string, overrides ...string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	drop := make(map[string]bool, len(overrides))
+	for _, kv := range overrides {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			drop[strings.ToUpper(kv[:idx])] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		key := kv
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			key = kv[:idx]
+		}
+		if drop[strings.ToUpper(key)] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, overrides...)
 }
 
 // log 追加一行任务日志；\r 进度行只保留最后一段。

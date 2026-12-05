@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -63,15 +65,104 @@ func (c *VersionChecker) PackageFor(bin string) (string, bool) {
 	return pkg.Name, true
 }
 
-// IsNpmManaged 判断二进制是否来自 npm 全局安装；自管理安装的 CLI（如 pi 的 ~/.pi）用 npm 更新不会生效。
-// 注意：可执行文件目录与 node_modules 目录的层级关系分平台不同，见 npmBinDir。
+// IsNpmManaged 判断二进制是否真的由 npm 全局包提供。
+// 只看目录前缀不够：npm 的全局 prefix 经常就是 ~/.local，而原生安装器也把可执行文件
+// 放在 ~/.local/bin（例如 claude 是 → ~/.local/share/claude/versions/x 的符号链接），
+// 那种情况下跑 npm install -g 会因为 bin 已存在直接 EEXIST 失败。
+// 判据：可执行文件在 npm 的 bin 目录里，且符号链接指向 node_modules，或 shim 脚本里
+// 引用了 node_modules。
 func (c *VersionChecker) IsNpmManaged(path string) bool {
-	root := npmGlobalRoot()
-	if path == "" || root == "" {
+	exe := strings.TrimSpace(path)
+	if exe == "" {
 		return false
 	}
-	binDir := strings.ToLower(npmBinDir(root))
-	return strings.HasPrefix(strings.ToLower(filepath.Clean(path)), binDir+string(filepath.Separator))
+	for _, root := range npmGlobalRoots() {
+		if !pathWithin(exe, npmBinDir(root)) {
+			continue
+		}
+		if npmBinProvides(exe, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// npmBinProvides 判断 bin 是否由 root 下的 npm 包提供。
+func npmBinProvides(exe, root string) bool {
+	if real, err := filepath.EvalSymlinks(exe); err == nil && !sameFsPath(real, exe) {
+		// POSIX 下 npm 用符号链接指向 node_modules 里的真实入口。
+		return pathWithin(real, root)
+	}
+	// 常规文件：Windows 的 .cmd / .ps1 shim 或老版本 npm 生成的包装脚本。
+	info, err := os.Stat(exe)
+	if err != nil || info.IsDir() || info.Size() > npmShimMaxSize {
+		return false
+	}
+	raw, err := os.ReadFile(exe)
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(bytes.ToLower(raw), []byte("node_modules"))
+}
+
+// npmShimMaxSize 以内才按 shim 脚本读取；更大的基本是原生二进制。
+const npmShimMaxSize = 64 << 10
+
+// existingDirs 过滤掉不存在的目录并去重，保留原有顺序。
+func existingDirs(candidates []string) []string {
+	out := make([]string, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, dir := range candidates {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		key := strings.ToLower(filepath.Clean(dir))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, dir)
+	}
+	return out
+}
+
+// pathWithin 判断 path 是否位于 dir 之内（含 dir 本身）。
+func pathWithin(path, dir string) bool {
+	path, dir = filepath.Clean(path), filepath.Clean(dir)
+	if sameFsPath(path, dir) {
+		return true
+	}
+	rel, err := filepath.Rel(dir, path)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// sameFsPath 比较两个文件系统路径是否相同；Windows 下大小写不敏感。
+func sameFsPath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// nativeInstallHome 从自管理 CLI 的路径推断它属于哪个 home：
+// <home>/.local/bin/<name>（以及 .bun / .npm-global 这类用户级安装目录）→ <home>；
+// 其它布局返回空。更新命令按 $HOME 决定装到哪，用它把 HOME 对齐到实际安装位置。
+func nativeInstallHome(exe string) string {
+	binDir := filepath.Clean(filepath.Dir(exe))
+	if filepath.Base(binDir) != "bin" {
+		return ""
+	}
+	prefixDir := filepath.Dir(binDir)
+	switch filepath.Base(prefixDir) {
+	case ".local", ".bun", ".npm-global":
+		return filepath.Dir(prefixDir)
+	}
+	return ""
 }
 
 // Invalidate 清空版本缓存（改了 CLI 路径 / 参数之后调用）。
