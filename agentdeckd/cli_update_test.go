@@ -112,19 +112,31 @@ func TestNativeInstallHome(t *testing.T) {
 }
 
 func TestSelfUpdateEnv(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), ".local", "bin", "claude")
-	env := selfUpdateEnv(exe)
-	if len(env) != 2 {
-		t.Fatalf("HOME 与安装位置不一致时应覆盖 HOME，实际 %v", env)
+	t.Setenv("XDG_CACHE_HOME", "")
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("读取用户 home 失败: %v", err)
 	}
-	if env[0] != "HOME="+filepath.Dir(filepath.Dir(filepath.Dir(exe))) {
+	tmp := t.TempDir()
+	exe := filepath.Join(tmp, ".local", "bin", "claude")
+	env := selfUpdateEnv(exe, map[string]string{"CLAUDE_CONFIG_DIR": "$HOME"})
+	if len(env) != 4 {
+		t.Fatalf("应覆盖 HOME / USERPROFILE / XDG_CACHE_HOME 并展开 extra，实际 %v", env)
+	}
+	if env[0] != "HOME="+tmp {
 		t.Errorf("HOME 覆盖值不对: %v", env)
 	}
-	if env[1] != "USERPROFILE="+filepath.Dir(filepath.Dir(filepath.Dir(exe))) {
+	if env[1] != "USERPROFILE="+tmp {
 		t.Errorf("USERPROFILE 覆盖值不对: %v", env)
 	}
-	if env := selfUpdateEnv(filepath.Join("/usr", "local", "bin", "claude")); env != nil {
-		t.Errorf("非 ~/.local/bin 布局不应覆盖环境，实际 %v", env)
+	if want := "XDG_CACHE_HOME=" + filepath.Join(userHome, ".cache"); env[2] != want {
+		t.Errorf("XDG_CACHE_HOME 应为 %q，实际 %q", want, env[2])
+	}
+	if want := "CLAUDE_CONFIG_DIR=" + userHome; env[3] != want {
+		t.Errorf("$HOME 应展开成原 HOME %q，实际 %q", want, env[3])
+	}
+	if env := selfUpdateEnv(filepath.Join("/usr", "local", "bin", "claude"), nil); env != nil {
+		t.Errorf("非用户级安装目录不应覆盖环境，实际 %v", env)
 	}
 }
 

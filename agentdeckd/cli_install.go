@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -130,7 +131,7 @@ func (c *CliInstaller) Start(id string) error {
 	}
 	c.mu.Unlock()
 
-	go c.run(ctx, jobTask{id: id, label: def.Name, kind: kind, exe: exe, npm: npm, pkg: pkg, self: self, updateArgs: def.Update})
+	go c.run(ctx, jobTask{id: id, label: def.Name, kind: kind, exe: exe, npm: npm, pkg: pkg, self: self, updateArgs: def.Update, updateEnv: def.UpdateEnv})
 	return nil
 }
 
@@ -144,6 +145,7 @@ type jobTask struct {
 	pkg        string
 	self       bool
 	updateArgs []string
+	updateEnv  map[string]string
 }
 
 func (c *CliInstaller) run(ctx context.Context, task jobTask) {
@@ -167,7 +169,7 @@ func (c *CliInstaller) run(ctx context.Context, task jobTask) {
 	if task.self {
 		// 原生安装器按 $HOME 决定装到哪里；HOME 与实际安装位置不一致时（容器里常见）
 		// 先对齐 HOME，否则会把新版本装进另一份，界面看起来“更新成功但版本没变”。
-		env = mergeEnv(env, selfUpdateEnv(task.exe)...)
+		env = mergeEnv(env, selfUpdateEnv(task.exe, task.updateEnv)...)
 	}
 	cmd.Env = env
 
@@ -215,15 +217,30 @@ func (c *CliInstaller) run(ctx context.Context, task jobTask) {
 // 原生安装器把 CLI 放在 <home>/.local/bin/<name>，并按 $HOME 选择新版本目录；
 // 容器里 HOME 常被指到 /data/home，而 PATH 上是挂载进来的 /home/ubuntu/.local/bin，
 // 不覆盖 HOME 就会出现“更新成功但版本没变”（claude update 正是这种行为）。
-func selfUpdateEnv(exe string) []string {
+func selfUpdateEnv(exe string, extra map[string]string) []string {
 	home := nativeInstallHome(exe)
 	if home == "" {
 		return nil
 	}
-	if current, err := os.UserHomeDir(); err == nil && sameFsPath(home, current) {
+	current, err := os.UserHomeDir()
+	if err != nil || sameFsPath(home, current) {
 		return nil
 	}
-	return []string{"HOME=" + home, "USERPROFILE=" + home}
+	env := []string{"HOME=" + home, "USERPROFILE=" + home}
+	// 对齐后的 HOME 往往只有挂载进来的子目录可写（容器里很常见），缓存继续放原 HOME。
+	if os.Getenv("XDG_CACHE_HOME") == "" {
+		env = append(env, "XDG_CACHE_HOME="+filepath.Join(current, ".cache"))
+	}
+	// 配置目录类变量（如 CLAUDE_CONFIG_DIR）指回原 HOME，安装位置和配置位置分开。
+	keys := make([]string, 0, len(extra))
+	for key := range extra {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		env = append(env, key+"="+strings.ReplaceAll(extra[key], "$HOME", current))
+	}
+	return env
 }
 
 // mergeEnv 用 overrides 覆盖 base 里的同名变量（不区分大小写，避免出现重复 HOME）。

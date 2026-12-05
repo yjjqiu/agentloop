@@ -37,6 +37,9 @@ type AgentDef struct {
 	Note          string   `json:"note,omitempty"`
 	Npm           string   `json:"npm,omitempty"`    // 默认 npm 包名，用于安装 / 更新
 	Update        []string `json:"update,omitempty"` // 自更新命令参数，例如 pi 的 ["update"]
+	// UpdateEnv 是自更新时补的环境变量；$HOME 会替换成安装位置对齐前的原 HOME。
+	// 原生安装器按 $HOME 找安装目录，对齐 HOME 后配置/缓存目录要指回原 HOME。
+	UpdateEnv map[string]string `json:"updateEnv,omitempty"`
 	Repo          string   `json:"repo,omitempty"`   // GitHub 仓库（owner/name），用于拉取最新发布说明
 	// Stages 是这款 CLI 在 6 个阶段上的适配度（0-5，5 最顶尖），键与流水线阶段一致。
 	Stages  map[string]int `json:"stages,omitempty"`

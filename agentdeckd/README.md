@@ -159,7 +159,9 @@ Windows 的 `.cmd` shim 必须引用 `node_modules` 才算。这样原生安装�
 npm 包，也就不会去跑必然 `EEXIST` 的 `npm install -g`。这类 CLI 走自己的 `update` / `upgrade`
 （Claude Code、Codex、Kimi、MiMo、OpenCode、Pi），并且自更新前会把 `HOME` 对齐到二进制
 所在的 home（`<home>/.local/bin/<name> → <home>`，`.bun` / `.npm-global` 同理），避免容器里 `HOME` 指到别处时
-「更新成功但版本没变」。更新结束会打印更新前后的版本，方便确认真正生效。
+「更新成功但版本没变」。`XDG_CACHE_HOME` 会指回原 HOME（对齐后的 home 常常只有挂载的子目录可写），
+`agents.json` 的 `updateEnv` 还可以把配置目录变量（如 Claude Code 的 `CLAUDE_CONFIG_DIR`）指回原 HOME。
+更新结束会打印更新前后的版本，方便确认真正生效。
 
 ## HTTP API
 

@@ -146,6 +146,9 @@
     "update": [
       "update"
     ],
+    "updateEnv": {
+      "CLAUDE_CONFIG_DIR": "$HOME"
+    },
     "altBins": [
       "claude.exe",
       "claude.cmd"
