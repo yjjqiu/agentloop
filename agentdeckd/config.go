@@ -50,22 +50,48 @@ type Config struct {
 	AtomGitToken string                    `json:"atomgitToken,omitempty"` // AtomGit token：仓库面板
 }
 
-// LoadConfig 读配置，文件不存在就用默认值。
-func LoadConfig(dir string) *Config {
-	cfg := &Config{
+// newConfig 返回一份带默认值的配置对象。
+func newConfig(dir string) *Config {
+	return &Config{
 		path:         filepath.Join(dir, "config.json"),
 		LocalBin:     defaultLocalBin,
 		Pipelines:    map[string]PipelineConfig{},
 		CliOverrides: map[string]CliOverride{},
 	}
+}
+
+// configBackupPath 是上一份已知良好配置，主文件损坏时用来恢复。
+func (c *Config) configBackupPath() string {
+	return c.path + ".bak"
+}
+
+// LoadConfig 读配置，文件不存在就用默认值；主文件损坏时尝试备份恢复，不再静默重置。
+func LoadConfig(dir string) *Config {
+	cfg := newConfig(dir)
 	raw, err := os.ReadFile(cfg.path)
 	if err != nil {
-		return cfg
+		return normalizeConfig(cfg)
 	}
 	if err := json.Unmarshal(raw, cfg); err != nil {
-		log.Printf("配置格式错误，使用默认值: %v", err)
-		return cfg
+		log.Printf("配置格式错误: %v，尝试从备份恢复", err)
+		cfg = newConfig(dir)
+		if backup, berr := os.ReadFile(cfg.configBackupPath()); berr == nil {
+			restored := newConfig(dir)
+			if jerr := json.Unmarshal(backup, restored); jerr == nil {
+				cfg = restored
+				log.Printf("已从配置备份恢复: %s", cfg.configBackupPath())
+			} else {
+				log.Printf("配置备份也无法解析，使用默认值: %v", jerr)
+			}
+		} else {
+			log.Printf("没有可用的配置备份，使用默认值: %v", berr)
+		}
 	}
+	return normalizeConfig(cfg)
+}
+
+// normalizeConfig 补齐缺省字段，保证调用方拿到的 map 不为 nil。
+func normalizeConfig(cfg *Config) *Config {
 	if cfg.LocalBin == "" && defaultLocalBin != "" {
 		cfg.LocalBin = defaultLocalBin
 	}
@@ -82,16 +108,24 @@ func LoadConfig(dir string) *Config {
 	return cfg
 }
 
-func (c *Config) saveLocked() {
+// saveLocked 原子落盘：先备份上一份能解析的配置，再临时文件 + fsync + rename 替换。
+// 保存失败必须返回给调用方，界面不能假装设置已经生效。
+func (c *Config) saveLocked() error {
 	raw, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
-		return
+		return fmt.Errorf("序列化配置失败: %w", err)
 	}
-	// 配置里有访问令牌和 GitHub token，只给当前用户读写。
-	if err := os.WriteFile(c.path, raw, 0o600); err != nil {
-		return
+	// 只备份仍然可解析的旧文件，避免把损坏内容覆盖到已知良好备份上。
+	if old, rerr := os.ReadFile(c.path); rerr == nil && json.Valid(old) {
+		if berr := atomicWriteFile(c.configBackupPath(), old, 0o600); berr != nil {
+			return fmt.Errorf("写入配置备份失败: %w", berr)
+		}
 	}
-	_ = os.Chmod(c.path, 0o600)
+	// 配置里有访问令牌和 GitHub token，只给当前用户读写（atomicWriteFile 内部 chmod）。
+	if err := atomicWriteFile(c.path, raw, 0o600); err != nil {
+		return fmt.Errorf("写入配置失败: %w", err)
+	}
+	return nil
 }
 
 // GitHubTokenValue 返回 GitHub token 明文（可能为空）。落盘时是加密的。
@@ -102,11 +136,11 @@ func (c *Config) GitHubTokenValue() string {
 }
 
 // SetGitHubToken 加密保存 GitHub token；空字符串表示清除。
-func (c *Config) SetGitHubToken(token string) {
+func (c *Config) SetGitHubToken(token string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.GitHubToken = sealSecret(token)
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // AtomGitTokenValue 返回 AtomGit token 明文（可能为空）。落盘时是加密的。
@@ -117,11 +151,11 @@ func (c *Config) AtomGitTokenValue() string {
 }
 
 // SetAtomGitToken 加密保存 AtomGit token；空字符串表示清除。
-func (c *Config) SetAtomGitToken(token string) {
+func (c *Config) SetAtomGitToken(token string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.AtomGitToken = sealSecret(token)
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // AuthTokenValue 返回持久化的访问令牌（可能为空）。
@@ -132,11 +166,11 @@ func (c *Config) AuthTokenValue() string {
 }
 
 // SetAuthToken 写入访问令牌并立即落盘。
-func (c *Config) SetAuthToken(token string) {
+func (c *Config) SetAuthToken(token string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.AuthToken = token
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // ChatPrefFor 返回某个项目保存的项目对话偏好（可能为空）。
@@ -148,10 +182,10 @@ func (c *Config) ChatPrefFor(root string) ChatPref {
 }
 
 // SetChatPref 保存某个项目的项目对话偏好并立即落盘。
-func (c *Config) SetChatPref(root string, pref ChatPref) {
+func (c *Config) SetChatPref(root string, pref ChatPref) error {
 	key := chatPrefKey(root)
 	if key == "" {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -159,7 +193,7 @@ func (c *Config) SetChatPref(root string, pref ChatPref) {
 		c.ChatPrefs = map[string]ChatPref{}
 	}
 	c.ChatPrefs[key] = pref
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // chatPrefKey 统一项目路径写法，Windows 下大小写不同也算同一个项目。
@@ -168,7 +202,7 @@ func chatPrefKey(root string) string {
 }
 
 // ClearChatPromptChoice 清掉所有项目「要不要发提示词」的选择，下次打开重新问一遍。
-func (c *Config) ClearChatPromptChoice() {
+func (c *Config) ClearChatPromptChoice() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for key, pref := range c.ChatPrefs {
@@ -177,7 +211,7 @@ func (c *Config) ClearChatPromptChoice() {
 			c.ChatPrefs[key] = pref
 		}
 	}
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // existsProjects 过滤掉已经不存在的目录。
@@ -205,12 +239,11 @@ func (c *Config) AddProject(path string) error {
 		}
 	}
 	c.Projects = append(c.Projects, path)
-	c.saveLocked()
-	return nil
+	return c.saveLocked()
 }
 
 // RemoveProject 从列表移除，必要时把 active 切走。
-func (c *Config) RemoveProject(path string) {
+func (c *Config) RemoveProject(path string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next := make([]string, 0, len(c.Projects))
@@ -230,11 +263,11 @@ func (c *Config) RemoveProject(path string) {
 			c.Active = next[0]
 		}
 	}
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // SetActive 切换当前项目，并持久化到配置文件。
-func (c *Config) SetActive(path string) {
+func (c *Config) SetActive(path string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if path != "" {
@@ -242,29 +275,29 @@ func (c *Config) SetActive(path string) {
 		path = filepath.Clean(path)
 	}
 	c.Active = path
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // SetLastCwd 记住最近一次新建终端的工作目录。
-func (c *Config) SetLastCwd(path string) {
+func (c *Config) SetLastCwd(path string) error {
 	if path == "" {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if samePath(c.LastCwd, path) {
-		return
+		return nil
 	}
 	c.LastCwd = path
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // SetLocalBin 记录 LoopForge Local 的入口脚本路径。
-func (c *Config) SetLocalBin(path string) {
+func (c *Config) SetLocalBin(path string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.LocalBin = path
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // GetCliOverride 读取某个 CLI 的覆盖设置。
@@ -293,7 +326,7 @@ func (c *Config) ProjectsSnapshot() []string {
 }
 
 // SetCliOverride 保存覆盖设置；清空且启用时删除条目，回到默认。
-func (c *Config) SetCliOverride(id string, ov CliOverride) {
+func (c *Config) SetCliOverride(id string, ov CliOverride) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.CliOverrides == nil {
@@ -304,26 +337,26 @@ func (c *Config) SetCliOverride(id string, ov CliOverride) {
 	} else {
 		c.CliOverrides[id] = ov
 	}
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // ResetCliOverride 恢复某个 CLI 的默认设置。
-func (c *Config) ResetCliOverride(id string) {
+func (c *Config) ResetCliOverride(id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.CliOverrides, id)
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 // SetPipeline 保存某个项目的阶段→CLI 映射。
-func (c *Config) SetPipeline(root string, cfg PipelineConfig) {
+func (c *Config) SetPipeline(root string, cfg PipelineConfig) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.Pipelines == nil {
 		c.Pipelines = map[string]PipelineConfig{}
 	}
 	c.Pipelines[filepath.Clean(root)] = cfg
-	c.saveLocked()
+	return c.saveLocked()
 }
 
 func samePath(a, b string) bool {
@@ -348,6 +381,22 @@ func writeSSE(w http.ResponseWriter, event Event) {
 		return
 	}
 	fmt.Fprintf(w, "data: %s\n\n", raw)
+}
+
+// maxJSONBody 是 API 请求体上限：需求 / 提示词再长也远低于 1MB。
+const maxJSONBody = 1 << 20
+
+// limitJSONBody 给所有写请求挂上 MaxBytesReader，避免认证客户端用超大 JSON 撑爆内存。
+func limitJSONBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // withCORS 只处理预检，不再给跨域来源发 ACAO。

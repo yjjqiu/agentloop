@@ -134,3 +134,123 @@ func writeArtifact(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func writeHandoff(t *testing.T, root, slug, stage, content string) string {
+	t.Helper()
+	path := filepath.Join(root, "artifacts", slug, ".agentdeck", "handoff", stage+".md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeArtifact(t, path, content)
+	return path
+}
+
+const handoffFixture = `# 交接说明
+## inputs_used
+- 需求报告
+## outputs
+- 技术方案
+## decisions
+- 采用方案 A
+## assumptions
+- 无
+## open_questions
+- 无
+## next_focus
+- 进入开发
+`
+
+// TestGateFreshnessForDispatchedStage 校验本 run 派发过的阶段必须写本轮的新产物 / 新交接包。
+func TestGateFreshnessForDispatchedStage(t *testing.T) {
+	root := t.TempDir()
+	m, run := newPipelineTestManager(root)
+	art := filepath.Join(root, "artifacts", run.slug, "01-requirement", "requirement-report.md")
+	if err := os.MkdirAll(filepath.Dir(art), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeArtifact(t, art, "# 需求\n")
+	state := artifactTestState("TASK-01", "artifacts/"+run.slug+"/01-requirement/requirement-report.md")
+	run.setSession("TASK-01", "s1") // 记录本轮派发时间
+	writeHandoff(t, root, run.slug, "TASK-01", handoffFixture)
+
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(art, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.checkGate(run, state, "TASK-01"); err == nil || !strings.Contains(err.Error(), "产物是本轮派发之前") {
+		t.Fatalf("旧产物应被新鲜度检查拦下，实际: %v", err)
+	}
+
+	// 产物换成新的，但交接包还是旧的：同样应失败。
+	if err := os.WriteFile(art, []byte("# 新需求\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handoff := filepath.Join(root, "artifacts", run.slug, ".agentdeck", "handoff", "TASK-01.md")
+	if err := os.Chtimes(handoff, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.checkGate(run, state, "TASK-01"); err == nil || !strings.Contains(err.Error(), "交接包是本轮派发之前") {
+		t.Fatalf("旧交接包应被新鲜度检查拦下，实际: %v", err)
+	}
+}
+
+// TestGateSkipsFreshnessForUndispatchedStage 校验恢复旧任务时，本 run 没派发过的已完成阶段不被新鲜度误伤。
+func TestGateSkipsFreshnessForUndispatchedStage(t *testing.T) {
+	root := t.TempDir()
+	m, run := newPipelineTestManager(root)
+	art := filepath.Join(root, "artifacts", run.slug, "01-requirement", "requirement-report.md")
+	if err := os.MkdirAll(filepath.Dir(art), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeArtifact(t, art, "# 旧需求\n")
+	handoff := writeHandoff(t, root, run.slug, "TASK-01", handoffFixture)
+	old := time.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(art, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(handoff, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	state := artifactTestState("TASK-01", "01-requirement/requirement-report.md")
+	if err := m.checkGate(run, state, "TASK-01"); err != nil {
+		t.Fatalf("本 run 未派发过的阶段不应做新鲜度要求: %v", err)
+	}
+}
+
+// TestHandoffSectionsRequireContent 校验六节必须按标题解析且有非空内容，仅出现节名不算通过。
+func TestHandoffSectionsRequireContent(t *testing.T) {
+	root := t.TempDir()
+	_, run := newPipelineTestManager(root)
+
+	writeHandoff(t, root, run.slug, "TASK-01", handoffFixture)
+	if err := checkHandoff(run, "TASK-01"); err != nil {
+		t.Fatalf("完整的六节交接包应通过: %v", err)
+	}
+
+	// 只有节名、空内容：不再因为子串出现就算齐全。
+	empty := `## inputs_used
+## outputs
+## decisions
+## assumptions
+## open_questions
+## next_focus
+`
+	writeHandoff(t, root, run.slug, "TASK-01", empty)
+	if err := checkHandoff(run, "TASK-01"); err == nil || !strings.Contains(err.Error(), "内容为空") {
+		t.Fatalf("空节交接包应失败，实际: %v", err)
+	}
+
+	// 兼容列表 / 加粗行内写法。
+	inline := `- **inputs_used**: 需求报告
+- **outputs**: 技术方案
+- **decisions**: 采用方案 A
+- **assumptions**: 无
+- **open_questions**: 无
+- **next_focus**: 进入开发
+`
+	writeHandoff(t, root, run.slug, "TASK-01", inline)
+	if err := checkHandoff(run, "TASK-01"); err != nil {
+		t.Fatalf("列表 / 加粗写法应被宽松解析: %v", err)
+	}
+}

@@ -127,7 +127,9 @@ func main() {
 	if token == "" && expose {
 		if generated := randomToken(); generated != "" {
 			token = generated
-			app.config.SetAuthToken(generated)
+			if err := app.config.SetAuthToken(generated); err != nil {
+				log.Printf("访问令牌未能持久化: %v", err)
+			}
 			log.Printf("已生成访问令牌（也可用 -token 指定）: %s", generated)
 		}
 	}
@@ -161,7 +163,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           withLogging(withCORS(guarded)),
+		Handler:           withLogging(withCORS(limitJSONBody(guarded))),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Printf("agentdeckd %s listening on http://%s", version, *addr)

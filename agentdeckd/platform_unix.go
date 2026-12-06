@@ -59,13 +59,15 @@ func (p *unixPTY) Wait(ctx context.Context) (uint32, error) {
 	}
 }
 
-// Close 关闭 PTY 并结束子进程。
+// Close 先结束整个进程组（CLI 派生的测试 / 语言服务等子进程），再关闭 PTY。
+// 只 Kill 根进程会留下忽略 SIGHUP 或换了进程组的后代，长期吃 CPU / 占项目锁。
+// 注意：不能用 processAlive(rootPID) 作为是否杀组的前提——Wait 回收根进程后
+// 该进程可能已经不存活，但它所在的进程组仍可能有后代，必须继续尝试 kill(-pgid)。
 func (p *unixPTY) Close() error {
-	err := p.file.Close()
 	if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
+		_ = killProcessTree(p.cmd.Process.Pid)
 	}
-	return err
+	return p.file.Close()
 }
 
 // startPTY 用 /bin/sh 启动命令，并把 stdio 接到伪终端。

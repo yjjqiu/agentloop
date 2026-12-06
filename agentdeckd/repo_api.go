@@ -401,14 +401,19 @@ func (a *App) registerRepoAPIRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "令牌格式不对（应为单行、不超过 4096 字符）")
 			return
 		}
+		var saveErr error
 		switch platform {
 		case repoPlatformGitHub:
-			a.config.SetGitHubToken(token)
+			saveErr = a.config.SetGitHubToken(token)
 			a.updates.Invalidate()
 		case repoPlatformAtomGit:
-			a.config.SetAtomGitToken(token)
+			saveErr = a.config.SetAtomGitToken(token)
 		default:
 			writeError(w, http.StatusBadRequest, "platform 只能是 github 或 atomgit")
+			return
+		}
+		if saveErr != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+saveErr.Error())
 			return
 		}
 		tokenSet := a.config.GitHubTokenValue() != ""

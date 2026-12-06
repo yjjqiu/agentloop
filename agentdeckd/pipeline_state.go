@@ -3,14 +3,24 @@ package main
 // workflow-state.json 读写、阶段状态与产物路径工具。
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+// patchStateMu 串行化 daemon 侧对状态文件的读-改-写。
+// 即使不同 run 的状态文件互不相干，统一串行也比丢更新安全：写入量很小。
+var patchStateMu sync.Mutex
+
+// stateFileWriter 是状态文件写入的测试注入点；生产环境始终是 atomicWriteFile。
+var stateFileWriter = atomicWriteFile
 
 type wfState struct {
 	CurrentStage string                     `json:"current_stage"`
@@ -244,6 +254,17 @@ func (m *PipelineManager) finishStageForce(run *pipelineRun, stage, reason strin
 	m.releaseSlot(run, stage)
 }
 
+// reconcileSessionsFor 是调度循环使用的回收入口：先与 Stop 的变更锁串行化，
+// 并复检代次 / 终态，保证 stopped 之后不会再关闭 PTY。
+func (m *PipelineManager) reconcileSessionsFor(run *pipelineRun, gen int64) {
+	run.mutMu.Lock()
+	defer run.mutMu.Unlock()
+	if !run.stepValid(gen) {
+		return
+	}
+	m.reconcileSessions(run)
+}
+
 // reconcileSessions 回收已经自行退出的阶段终端：CLI 收工或崩溃后进程先没了，
 // 但绑定和槽位还留着；这里补归档、解除绑定并归还槽位。
 func (m *PipelineManager) reconcileSessions(run *pipelineRun) {
@@ -275,6 +296,14 @@ func nextStage(stage string) string {
 	return ""
 }
 
+// finalStage 返回流程里的最后一个阶段（完成门禁必须校验它）。
+func finalStage() string {
+	if len(stageOrder) == 0 {
+		return ""
+	}
+	return stageOrder[len(stageOrder)-1]
+}
+
 func nextPending(state wfState) string {
 	for _, key := range stageOrder {
 		switch state.status(key) {
@@ -287,7 +316,11 @@ func nextPending(state wfState) string {
 }
 
 // patchState 读改写 workflow-state.json，保留未知字段。
+// 同一状态文件的读-改-写必须串行，否则调度循环与 Reject 并发时会互相覆盖丢键。
+// 临时文件必须唯一：固定 tmp 路径会让两个 daemon 侧写入互相搬走字节并触发 ENOENT。
 func patchState(path string, mutate func(map[string]any)) error {
+	patchStateMu.Lock()
+	defer patchStateMu.Unlock()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -301,20 +334,39 @@ func patchState(path string, mutate func(map[string]any)) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".agentdeck.tmp"
-	if err := os.WriteFile(tmp, append(next, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return stateFileWriter(path, append(next, '\n'), 0o644)
 }
 
 // createRunWorkspace 从需求创建 artifacts 目录和初始 workflow-state.json。
+// 目录用 os.Mkdir 的 O_EXCL 语义独占创建：即使随机后缀碰撞也不会覆盖别人的工作区。
 func createRunWorkspace(root, requirement string) (string, error) {
 	root = filepath.Clean(root)
-	slug := slugFromRequirement(requirement)
-	dir := filepath.Join(root, "artifacts", slug)
+	artifacts := filepath.Join(root, "artifacts")
+	if err := os.MkdirAll(artifacts, 0o755); err != nil {
+		return "", err
+	}
+
+	var slug, dir string
+	created := false
+	for attempt := 0; attempt < 8; attempt++ {
+		slug = slugFromRequirement(requirement)
+		dir = filepath.Join(artifacts, slug)
+		err := os.Mkdir(dir, 0o755)
+		if err == nil {
+			created = true
+			break
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+	}
+	if !created {
+		return "", fmt.Errorf("无法创建唯一的工作区目录（随机后缀连续碰撞）")
+	}
+
 	for _, sub := range []string{"01-requirement", "02-design", "03-code", "04-e2e", "05-knowledge", "01-solo"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			_ = os.RemoveAll(dir)
 			return "", err
 		}
 	}
@@ -352,12 +404,34 @@ func createRunWorkspace(root, requirement string) (string, error) {
 	}
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
+		_ = os.RemoveAll(dir)
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "workflow-state.json"), append(raw, '\n'), 0o644); err != nil {
+	if err := writeFileExclusive(filepath.Join(dir, "workflow-state.json"), append(raw, '\n'), 0o644); err != nil {
+		_ = os.RemoveAll(dir)
 		return "", err
 	}
 	return slug, nil
+}
+
+// writeFileExclusive 用 O_CREATE|O_EXCL 创建一个全新文件，已存在时返回错误。
+// 用于工作区初始化这种「绝不能覆盖旧文件」的场景。
+func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	return f.Close()
 }
 
 func slugFromRequirement(requirement string) string {
@@ -380,5 +454,47 @@ func slugFromRequirement(requirement string) string {
 	if slug == "" {
 		slug = "task"
 	}
-	return fmt.Sprintf("%s-%s", slug, time.Now().Format("0102-1504"))
+	// 随机后缀防同一分钟内两次新建落到同一个 artifacts/<slug>，互相覆盖状态。
+	return fmt.Sprintf("%s-%s-%s", slug, slugNow().Format("0102-1504"), slugSuffix())
+}
+
+// slugNow / slugSuffix 是工作区命名的时间与后缀测试注入点，便于稳定复现碰撞。
+var (
+	slugNow    = time.Now
+	slugSuffix = randomSlugSuffix
+)
+
+// randomSlugSuffix 返回至少 64 bit 的随机后缀；随机源不可用时退回纳秒时间。
+func randomSlugSuffix() string {
+	return randomHex(8)
+}
+
+// randomHex 返回 n 字节的十六进制随机串（长度 2n）；随机源不可用时退回纳秒 + pid。
+func randomHex(n int) string {
+	if n <= 0 {
+		n = 1
+	}
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err == nil {
+		return hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("%016x", uint64(time.Now().UnixNano())^uint64(os.Getpid()))
+}
+
+// validSlug 校验显式传入的 slug，拒绝路径分隔符、.. 和绝对路径，
+// 避免 lease / state 路径逃出 artifacts 子树。
+func validSlug(slug string) bool {
+	if slug == "" || slug == "." || slug == ".." {
+		return false
+	}
+	if strings.ContainsAny(slug, `/\`) || strings.ContainsRune(slug, 0) {
+		return false
+	}
+	if filepath.IsAbs(slug) || filepath.VolumeName(slug) != "" {
+		return false
+	}
+	if strings.Contains(slug, "..") {
+		return false
+	}
+	return true
 }

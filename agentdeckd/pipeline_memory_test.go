@@ -3,22 +3,27 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 // stubPty 是测试用的假终端：不启动进程，只记录 close。
-type stubPty struct{ closed bool }
+type stubPty struct {
+	closed bool
+	closes int
+}
 
 func (p *stubPty) Read([]byte) (int, error)             { return 0, io.EOF }
 func (p *stubPty) Write(b []byte) (int, error)          { return len(b), nil }
 func (p *stubPty) Resize(int, int) error                { return nil }
 func (p *stubPty) Wait(context.Context) (uint32, error) { return 0, nil }
-func (p *stubPty) Close() error                         { p.closed = true; return nil }
+func (p *stubPty) Close() error                         { p.closed = true; p.closes++; return nil }
 func (p *stubPty) PID() int                             { return 0 }
 
 func newPipelineTestManager(root string) (*PipelineManager, *pipelineRun) {
@@ -27,13 +32,15 @@ func newPipelineTestManager(root string) (*PipelineManager, *pipelineRun) {
 		config:   &Config{Pipelines: map[string]PipelineConfig{}},
 	}
 	m := &PipelineManager{
-		app:  app,
-		runs: map[string]*pipelineRun{},
-		live: map[string]struct{}{},
+		app:        app,
+		runs:       map[string]*pipelineRun{},
+		live:       map[string]struct{}{},
+		instanceID: "test-instance",
 	}
 	run := &pipelineRun{
 		root:       root,
 		slug:       "demo",
+		runID:      "test-run",
 		status:     "running",
 		sessions:   map[string]string{},
 		attempts:   map[string]int{},
@@ -243,5 +250,140 @@ func TestSessionIdle(t *testing.T) {
 	}
 	if idle := m.sessionIdle("missing"); idle != 0 {
 		t.Fatalf("不存在的会话应返回 0，实际 %v", idle)
+	}
+}
+
+// TestEvictTerminalRuns 校验超过保留期的终态 run 被驱逐，活跃 / 新终态保留。
+func TestEvictTerminalRuns(t *testing.T) {
+	root := t.TempDir()
+	m, _ := newPipelineTestManager(root)
+	now := time.Now()
+
+	oldRun := &pipelineRun{root: root, slug: "old", status: "done", terminalAt: now.Add(-2 * pipelineRunRetention)}
+	newRun := &pipelineRun{root: root, slug: "new", status: "done", terminalAt: now.Add(-time.Minute)}
+	activeRun := &pipelineRun{root: root, slug: "active", status: "running"}
+	for _, run := range []*pipelineRun{oldRun, newRun, activeRun} {
+		m.runs[pipeKey(root, run.slug)] = run
+	}
+
+	m.evictTerminalRunsLocked(now)
+
+	if _, ok := m.runs[pipeKey(root, "old")]; ok {
+		t.Fatal("超过保留期的终态 run 应被驱逐")
+	}
+	for _, slug := range []string{"new", "active"} {
+		if _, ok := m.runs[pipeKey(root, slug)]; !ok {
+			t.Fatalf("%s run 不应被驱逐", slug)
+		}
+	}
+}
+
+// TestResumeSurvivesConcurrentSnapshotEviction 用真实 Resume + 并发 Snapshot 覆盖
+// 终态驱逐链路：Resume 取得 run 指针后、循环启动前，Snapshot 不能把它从 map 里驱逐。
+func TestResumeSurvivesConcurrentSnapshotEviction(t *testing.T) {
+	root := t.TempDir()
+	m, _ := newPipelineTestManager(root)
+	run := &pipelineRun{
+		root:       root,
+		slug:       "demo",
+		runID:      "run-resume",
+		status:     "stopped",
+		terminalAt: time.Now().Add(-2 * pipelineRunRetention),
+		sessions:   map[string]string{},
+		attempts:   map[string]int{},
+		dispatched: map[string]time.Time{},
+		confirmed:  map[string]bool{},
+		reworks:    map[string]int{},
+		editions:   map[string]string{},
+	}
+	m.runs[pipeKey(root, run.slug)] = run
+
+	oldTick := pipelineTick
+	pipelineTick = time.Hour
+	t.Cleanup(func() { pipelineTick = oldTick })
+
+	oldWriter := leaseWriteFile
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var once sync.Once
+	leaseWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		once.Do(func() { close(writeStarted) })
+		<-releaseWrite
+		return oldWriter(path, data, perm)
+	}
+	t.Cleanup(func() { leaseWriteFile = oldWriter })
+
+	errs := make(chan error, 1)
+	go func() { errs <- m.Resume(root, run.slug) }()
+	select {
+	case <-writeStarted:
+	case err := <-errs:
+		t.Fatalf("Resume 在租约写入前就返回了: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 Resume 进入租约写入超时")
+	}
+
+	// 此时 beginResume 已标记 resuming，Snapshot 的终态驱逐必须跳过这个 run。
+	views := m.Snapshot(root)
+	if len(views) != 1 || views[0].Slug != run.slug {
+		t.Fatalf("恢复中的 run 不应被 Snapshot 驱逐，views=%+v", views)
+	}
+	if _, ok := m.runs[pipeKey(root, run.slug)]; !ok {
+		t.Fatal("恢复中的 run 不应从 runs map 中消失")
+	}
+
+	close(releaseWrite)
+	if err := <-errs; err != nil {
+		t.Fatalf("Resume 失败: %v", err)
+	}
+	if !run.loopIsRunning() || run.state() != "running" {
+		t.Fatalf("Resume 后应有运行中的循环，running=%v status=%q", run.loopIsRunning(), run.state())
+	}
+	if views := m.Snapshot(root); len(views) != 1 {
+		t.Fatalf("Resume 完成后 run 仍应保留在 Snapshot 中，实际 %d 条", len(views))
+	}
+	run.stopAndWait(time.Second)
+}
+
+// TestEvictTerminalRunsCap 校验终态 run 数量超过上限时优先淘汰最旧的。
+func TestEvictTerminalRunsCap(t *testing.T) {
+	root := t.TempDir()
+	m, _ := newPipelineTestManager(root)
+	now := time.Now()
+	for i := 0; i < maxRetainedTerminalRuns+5; i++ {
+		slug := fmt.Sprintf("run-%d", i)
+		m.runs[pipeKey(root, slug)] = &pipelineRun{
+			root: root, slug: slug, status: "done",
+			terminalAt: now.Add(time.Duration(i) * time.Second),
+		}
+	}
+	m.evictTerminalRunsLocked(now)
+	if len(m.runs) != maxRetainedTerminalRuns {
+		t.Fatalf("终态 run 应被限制到 %d 个，实际 %d", maxRetainedTerminalRuns, len(m.runs))
+	}
+	if _, ok := m.runs[pipeKey(root, "run-0")]; ok {
+		t.Fatal("最旧的终态 run 应先被驱逐")
+	}
+	if _, ok := m.runs[pipeKey(root, fmt.Sprintf("run-%d", maxRetainedTerminalRuns+4))]; !ok {
+		t.Fatal("最新的终态 run 应保留")
+	}
+}
+
+// TestMemoryAdmission 校验低可用内存拒绝新终端，读不到内存时按放行处理。
+func TestMemoryAdmission(t *testing.T) {
+	old := availableMemoryFn
+	t.Cleanup(func() { availableMemoryFn = old })
+
+	availableMemoryFn = func() uint64 { return minAvailableMemory - 1 }
+	if err := memoryAdmissionError(); err == nil {
+		t.Fatal("可用内存低于阈值时应拒绝启动终端")
+	}
+	availableMemoryFn = func() uint64 { return minAvailableMemory + 1 }
+	if err := memoryAdmissionError(); err != nil {
+		t.Fatalf("可用内存充足时应放行: %v", err)
+	}
+	availableMemoryFn = func() uint64 { return 0 }
+	if err := memoryAdmissionError(); err != nil {
+		t.Fatalf("读不到内存时应放行: %v", err)
 	}
 }

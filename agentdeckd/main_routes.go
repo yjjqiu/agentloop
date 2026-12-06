@@ -79,18 +79,29 @@ func (a *App) registerSystemRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "请求体不是 JSON")
 			return
 		}
+		var saveErr error
 		if body.LastCwd != "" {
-			a.config.SetLastCwd(body.LastCwd)
+			saveErr = a.config.SetLastCwd(body.LastCwd)
 		}
 		if body.LocalBin != "" {
-			a.config.SetLocalBin(body.LocalBin)
+			if err := a.config.SetLocalBin(body.LocalBin); err != nil && saveErr == nil {
+				saveErr = err
+			}
 		}
 		if body.GitHubToken != nil {
-			a.config.SetGitHubToken(*body.GitHubToken)
+			if err := a.config.SetGitHubToken(*body.GitHubToken); err != nil && saveErr == nil {
+				saveErr = err
+			}
 			a.updates.Invalidate()
 		}
 		if body.AtomGitToken != nil {
-			a.config.SetAtomGitToken(*body.AtomGitToken)
+			if err := a.config.SetAtomGitToken(*body.AtomGitToken); err != nil && saveErr == nil {
+				saveErr = err
+			}
+		}
+		if saveErr != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+saveErr.Error())
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
@@ -128,7 +139,10 @@ func (a *App) registerProjectRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		a.config.SetActive(body.Path)
+		if err := a.config.SetActive(body.Path); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -140,7 +154,10 @@ func (a *App) registerProjectRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "缺少 path")
 			return
 		}
-		a.config.RemoveProject(body.Path)
+		if err := a.config.RemoveProject(body.Path); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -152,7 +169,10 @@ func (a *App) registerProjectRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "缺少 path")
 			return
 		}
-		a.config.SetActive(body.Path)
+		if err := a.config.SetActive(body.Path); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -237,13 +257,16 @@ func (a *App) registerCliRoutes(mux *http.ServeMux) {
 				return
 			}
 		}
-		a.config.SetCliOverride(body.ID, CliOverride{
+		if err := a.config.SetCliOverride(body.ID, CliOverride{
 			Path:    strings.TrimSpace(body.Path),
 			Args:    args,
 			Mode:    mode,
 			Package: strings.TrimSpace(body.Package),
 			Enabled: body.Enabled,
-		})
+		}); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		a.versions.Invalidate()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clis": a.cliList()})
 	})
@@ -256,7 +279,10 @@ func (a *App) registerCliRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "缺少 id")
 			return
 		}
-		a.config.ResetCliOverride(body.ID)
+		if err := a.config.ResetCliOverride(body.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		a.versions.Invalidate()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clis": a.cliList()})
 	})
@@ -287,7 +313,7 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "缺少 root、slug 或 stage")
 			return
 		}
-		if strings.ContainsAny(slug, `/\`) || slug == "." || slug == ".." {
+		if !validSlug(slug) {
 			writeError(w, http.StatusBadRequest, "slug 不合法")
 			return
 		}
@@ -358,7 +384,10 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 		if body.StageTimeoutMin != nil {
 			cfg.StageTimeoutMin = *body.StageTimeoutMin
 		}
-		a.pipes.SetConfig(body.Root, cfg)
+		if err := a.pipes.SetConfig(body.Root, cfg); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
 	})
 
@@ -390,6 +419,10 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "缺少 root 或 slug")
 			return
 		}
+		if !validSlug(body.Slug) {
+			writeError(w, http.StatusBadRequest, "slug 不合法")
+			return
+		}
 		a.pipes.Stop(body.Root, body.Slug)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
@@ -403,7 +436,14 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, "缺少 root 或 slug")
 			return
 		}
-		a.pipes.Resume(body.Root, body.Slug)
+		if !validSlug(body.Slug) {
+			writeError(w, http.StatusBadRequest, "slug 不合法")
+			return
+		}
+		if err := a.pipes.Resume(body.Root, body.Slug); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -469,7 +509,7 @@ func (a *App) registerSessionRoutes(mux *http.ServeMux) {
 		if body.Agent != "" {
 			session.SetAgent(body.Agent)
 		}
-		a.config.SetLastCwd(body.Cwd)
+		_ = a.config.SetLastCwd(body.Cwd)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": session.Snapshot()})
 	})
 

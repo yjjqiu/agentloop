@@ -84,7 +84,10 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 		if body.SendPrompt != nil {
 			pref.SendPrompt = body.SendPrompt
 		}
-		a.config.SetChatPref(root, pref)
+		if err := a.config.SetChatPref(root, pref); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "root": root, "agent": pref.Agent, "mode": pref.Mode, "sendPrompt": pref.SendPrompt,
 		})
@@ -92,7 +95,10 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 
 	// POST /prompt/reset：清掉所有项目记住的选择，下次打开重新问。
 	mux.HandleFunc("POST /api/v1/projects/chat/prompt/reset", func(w http.ResponseWriter, r *http.Request) {
-		a.config.ClearChatPromptChoice()
+		if err := a.config.ClearChatPromptChoice(); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -157,7 +163,12 @@ func (a *App) registerChatRoutes(mux *http.ServeMux) {
 		if body.Fresh {
 			pref.ResumeID = ""
 		}
-		a.config.SetChatPref(root, pref)
+		if err := a.config.SetChatPref(root, pref); err != nil {
+			// 偏好没保存成功就不能留下一个已启动、却没人管理的终端。
+			a.sessions.Close(session.ID)
+			writeError(w, http.StatusInternalServerError, "保存配置失败："+err.Error())
+			return
+		}
 		// 记下这次 Claude 的会话 id，daemon 重启后好接着聊。
 		if agent.ID == "claude-code" {
 			go a.rememberClaudeChat(root, started)
@@ -206,7 +217,7 @@ func (a *App) rememberClaudeChat(root string, started time.Time) {
 			pref := a.config.ChatPrefFor(root)
 			if pref.ResumeID != id {
 				pref.ResumeID = id
-				a.config.SetChatPref(root, pref)
+				_ = a.config.SetChatPref(root, pref)
 			}
 			return
 		}

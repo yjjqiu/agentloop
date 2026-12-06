@@ -51,11 +51,27 @@ type Session struct {
 	lastOut  time.Time
 	state    string
 	exitCode int
-	closed   bool
+	exitedAt time.Time // 进程退出时刻，用于 TTL / 数量驱逐
+	closed   bool      // PTY 句柄是否已关闭（防止重复关闭）
 }
 
 // maxBuffer 控制重连时能回放多少历史输出。
 const maxBuffer = 256 * 1024
+
+const (
+	// maxSessions 是会话总数上限，防止无界创建终端耗尽 FD / 内存。
+	maxSessions = 32
+	// maxRetainedExited 是最多保留多少个已退出会话供查看（超出后驱逐最旧的）。
+	maxRetainedExited = 16
+	// exitedSessionTTL 是已退出会话的保留时长，超时即驱逐。
+	exitedSessionTTL = time.Hour
+)
+
+// sessionEvictInterval 是后台驱逐已退出会话的周期；变量形式便于测试缩短。
+var sessionEvictInterval = 5 * time.Minute
+
+// sessionStartPTY 是 Start 启动 PTY 的测试注入点。
+var sessionStartPTY = startPTY
 
 // appendBuffer 记录输出，方便晚订阅的前端补齐历史。
 // 超过上限时从尾部保留，并尽量把起点挪到完整的 ANSI 序列上，避免重放时把半截转义当文字。
@@ -196,15 +212,12 @@ func (s *Session) State() string {
 	return s.state
 }
 
+// broadcast 在持有 s.mu 时完成非阻塞发送；unsubscribe 也在同一把锁内删除并关闭。
+// 这样广播不会拿到一个即将被关闭的 channel，避免 send on closed channel 把 daemon 打崩。
 func (s *Session) broadcast(event Event) {
 	s.mu.Lock()
-	subs := make([]chan Event, 0, len(s.subs))
+	defer s.mu.Unlock()
 	for ch := range s.subs {
-		subs = append(subs, ch)
-	}
-	s.mu.Unlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- event:
 		default: // 订阅者太慢就丢帧，别把终端堵死
@@ -238,21 +251,92 @@ func (s *Session) subscribeWithHistory(since, gen int64) ([]byte, bool, chan Eve
 
 func (s *Session) unsubscribe(ch chan Event) {
 	s.mu.Lock()
-	delete(s.subs, ch)
+	defer s.mu.Unlock()
+	// 幂等：重复退订不能二次 close。
+	if _, ok := s.subs[ch]; ok {
+		delete(s.subs, ch)
+		close(ch)
+	}
+}
+
+// closePTY 幂等地关闭 PTY 主句柄。进程退出后调用可立即释放 FD；
+// 保留 buffer 中的有限文本尾巴，前端仍可通过 tail / 重连查看最近输出。
+func (s *Session) closePTY() {
+	s.mu.Lock()
+	if s.closed || s.pty == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	handle := s.pty
 	s.mu.Unlock()
-	close(ch)
+	_ = handle.Close()
+}
+
+// finish 是进程等待路径的收尾：记录退出状态、关闭 PTY、广播 exit，
+// 然后关闭所有订阅 channel，保证已连接但没收到 exit（慢消费者丢帧）的 SSE 也能退出。
+func (s *Session) finish(waitErr error, code uint32) {
+	state := "exited"
+	if waitErr != nil {
+		state = "error"
+	}
+	s.mu.Lock()
+	s.state = state
+	s.exitCode = int(code)
+	s.exitedAt = time.Now()
+	s.mu.Unlock()
+	s.closePTY()
+	s.broadcast(Event{Type: "exit", ExitCode: int(code)})
+	s.closeSubscribers()
+}
+
+// closeSubscribers 在持锁状态下移除并关闭全部订阅 channel。
+// 与 broadcast / unsubscribe 使用同一把锁，关闭后不会再有 send-on-closed-channel。
+func (s *Session) closeSubscribers() {
+	s.mu.Lock()
+	for ch := range s.subs {
+		delete(s.subs, ch)
+		close(ch)
+	}
+	s.mu.Unlock()
 }
 
 // SessionManager 管理所有 PTY 会话。
 type SessionManager struct {
-	mu    sync.Mutex
-	seq   int
-	items map[string]*Session
+	mu        sync.Mutex
+	seq       int
+	items     map[string]*Session
+	evictStop chan struct{}
+	evictOnce sync.Once
 }
 
-// NewSessionManager 创建会话管理器。
+// NewSessionManager 创建会话管理器，并启动后台驱逐循环：
+// 不能只在新建会话时清理，否则一个空闲 daemon 会一直保留已退出会话。
 func NewSessionManager() *SessionManager {
-	return &SessionManager{items: make(map[string]*Session)}
+	m := &SessionManager{
+		items:     make(map[string]*Session),
+		evictStop: make(chan struct{}),
+	}
+	go m.evictLoop()
+	return m
+}
+
+func (m *SessionManager) evictLoop() {
+	ticker := time.NewTicker(sessionEvictInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			m.evictExited()
+		case <-m.evictStop:
+			return
+		}
+	}
+}
+
+// shutdownEviction 停止后台驱逐（主要给测试收尾）。
+func (m *SessionManager) shutdownEviction() {
+	m.evictOnce.Do(func() { close(m.evictStop) })
 }
 
 // Count 返回当前会话数。
@@ -260,6 +344,53 @@ func (m *SessionManager) Count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.items)
+}
+
+// evictExited 驱逐过期 / 超量的已退出会话，释放 map 条目和残余句柄。
+func (m *SessionManager) evictExited() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.evictExitedLocked(time.Now())
+}
+
+// evictExitedLocked 调用方必须持有 m.mu。
+func (m *SessionManager) evictExitedLocked(now time.Time) {
+	type exitedItem struct {
+		id string
+		at time.Time
+	}
+	exited := make([]exitedItem, 0, len(m.items))
+	for id, s := range m.items {
+		s.mu.Lock()
+		state, at := s.state, s.exitedAt
+		s.mu.Unlock()
+		if state == "running" {
+			continue
+		}
+		if !at.IsZero() && now.Sub(at) > exitedSessionTTL {
+			m.removeLocked(id)
+			continue
+		}
+		exited = append(exited, exitedItem{id: id, at: at})
+	}
+	if len(exited) <= maxRetainedExited {
+		return
+	}
+	sort.Slice(exited, func(i, j int) bool { return exited[i].at.Before(exited[j].at) })
+	for i := 0; i < len(exited)-maxRetainedExited; i++ {
+		m.removeLocked(exited[i].id)
+	}
+}
+
+// removeLocked 删除会话条目并关闭残余 PTY / 订阅；调用方必须持有 m.mu。
+func (m *SessionManager) removeLocked(id string) {
+	session := m.items[id]
+	if session == nil {
+		return
+	}
+	delete(m.items, id)
+	session.closePTY()
+	session.closeSubscribers()
 }
 
 // List 返回全部会话快照。
@@ -349,13 +480,36 @@ func (m *SessionManager) Start(command, cwd string) (*Session, error) {
 	if info, err := os.Stat(workdir); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("工作目录不存在: %s", workdir)
 	}
+	// 与流水线派发一致的内存准入：API 直接创建终端也要受同一阈值约束。
+	if err := memoryAdmissionError(); err != nil {
+		return nil, err
+	}
 
-	handle, err := startPTY(command, workdir, 120, 32)
+	// 创建新终端前先驱逐可以回收的旧会话，并检查总会话上限。
+	m.mu.Lock()
+	m.evictExitedLocked(time.Now())
+	if len(m.items) >= maxSessions {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("会话数已达上限（%d），请先关闭不需要的终端", maxSessions)
+	}
+	m.mu.Unlock()
+
+	handle, err := sessionStartPTY(command, workdir, 120, 32)
 	if err != nil {
 		return nil, fmt.Errorf("启动失败: %w", err)
 	}
 
 	m.mu.Lock()
+	// 并发 Start 可能同时通过上面的预检查，插入前再确认一次。
+	m.evictExitedLocked(time.Now())
+	if len(m.items) >= maxSessions {
+		m.mu.Unlock()
+		_ = handle.Close()
+		// Close 只是结束进程；不 Wait 回收就会在 Unix 下留下僵尸进程。
+		// 这里已经不在任何会话条目里，异步等待即可，不能阻塞 API。
+		go func() { _, _ = handle.Wait(context.Background()) }()
+		return nil, fmt.Errorf("会话数已达上限（%d），请先关闭不需要的终端", maxSessions)
+	}
 	m.seq++
 	id := fmt.Sprintf("s%d", m.seq)
 	session := &Session{
@@ -387,16 +541,13 @@ func (m *SessionManager) Start(command, cwd string) (*Session, error) {
 				break
 			}
 		}
+		// 读端结束说明 PTY 不会再产出；关掉主句柄释放 FD（保留 buffer 尾巴供查看）。
+		session.closePTY()
 	}()
 
 	go func() {
 		code, waitErr := handle.Wait(context.Background())
-		state := "exited"
-		if waitErr != nil {
-			state = "error"
-		}
-		session.setState(state, int(code))
-		session.broadcast(Event{Type: "exit", ExitCode: int(code)})
+		session.finish(waitErr, code)
 	}()
 
 	return session, nil
@@ -441,13 +592,14 @@ func (m *SessionManager) Resize(id string, cols, rows int) {
 	_ = session.pty.Resize(cols, rows)
 }
 
-// Close 结束会话并释放 PTY。
+// Close 结束会话并释放 PTY / SSE 订阅。
 func (m *SessionManager) Close(id string) {
 	session := m.get(id)
 	if session == nil {
 		return
 	}
-	_ = session.pty.Close()
+	session.closePTY()
+	session.closeSubscribers()
 	m.mu.Lock()
 	delete(m.items, id)
 	m.mu.Unlock()

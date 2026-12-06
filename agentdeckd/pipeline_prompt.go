@@ -50,7 +50,7 @@ func (m *PipelineManager) stagePrompt(run *pipelineRun, stage string, state wfSt
 
 	fmt.Fprintf(&b, "只做本阶段：产物写入 %s；完成后只更新 stages.%s 的 status、artifact_path、completed_at、conclusion，", outDir, stage)
 	b.WriteString("不要修改 current_stage、last_event、next_target，也不要开始下一阶段。")
-	fmt.Fprintf(&b, "结束前把交接写到 %s，必须包含六节：inputs_used / outputs / decisions / assumptions / open_questions / next_focus；没有未决问题时 open_questions 留空。", filepath.Join(handoffDir, stage+".md"))
+	fmt.Fprintf(&b, "结束前把交接写到 %s，必须包含六节：inputs_used / outputs / decisions / assumptions / open_questions / next_focus；每节都要有非空内容，没有未决问题时在 open_questions 下写「无」。", filepath.Join(handoffDir, stage+".md"))
 	b.WriteString("全程自主执行：不要向用户提问或等待确认，信息不足就按最小可行假设继续，并把假设写进结论。")
 	fmt.Fprintf(&b, "完成时输出一行 STAGE_DONE %s。", stage)
 
@@ -108,6 +108,23 @@ func reworkTarget(stage string) string {
 	return ""
 }
 
+// promptArtifactPath 与门禁使用同一套解析规则，避免再拼出 artifacts/<slug>/artifacts/<slug>/...。
+// 解析器返回空表示路径被 containment 拒绝（而不是简单的“文件不存在”），
+// 因此回退拼接后必须再次做同样的 containment 校验；越界路径直接丢弃。
+func promptArtifactPath(run *pipelineRun, p string) string {
+	if resolved := resolveArtifactPath(run, p); resolved != "" {
+		return resolved
+	}
+	if p == "" || filepath.IsAbs(p) {
+		return ""
+	}
+	fb := filepath.Join(run.root, "artifacts", run.slug, p)
+	if !withinDir(run.root, fb) {
+		return ""
+	}
+	return fb
+}
+
 // upstreamInputs 列出本阶段应当阅读的上游产物，避免依赖别人的对话历史。
 func upstreamInputs(run *pipelineRun, state wfState, stage string) []string {
 	dir := filepath.Join(run.root, "artifacts", run.slug)
@@ -124,10 +141,12 @@ func upstreamInputs(run *pipelineRun, state wfState, stage string) []string {
 		path := stageArtifactPath(state, key)
 		if path == "" {
 			path = filepath.Join(dir, stageMeta[key].Dir)
-		} else if !filepath.IsAbs(path) {
-			path = filepath.Join(dir, path)
+		} else {
+			path = promptArtifactPath(run, path)
 		}
-		out = append(out, path)
+		if path != "" {
+			out = append(out, path)
+		}
 	}
 	if len(out) == 0 {
 		out = append(out, filepath.Join(dir, "workflow-state.json"))
@@ -197,9 +216,7 @@ func rejectPacket(run *pipelineRun, state wfState, target string) string {
 		}
 		return fmt.Sprintf("上一轮 %s 未通过，按它的报告修复后再交付。", stageMeta[from].Label)
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
-	}
+	path = promptArtifactPath(run, path)
 	text := readSnippet(path, 2000)
 	if text == "" {
 		return fmt.Sprintf("上一轮 %s 未通过，按它的报告修复后再交付。", stageMeta[from].Label)
