@@ -91,6 +91,35 @@ func ptyAvailable() error {
 // wrapCommand 在 POSIX 下不需要改命令，保留给 startPTY 的对称调用。
 func wrapCommand(command string) string { return command }
 
+// quoteArgForShell 按 POSIX sh 的双引号规则引用单个参数。
+// 只放行安全字符集，其余一律用双引号包裹；双引号内反引号、$ 仍会触发命令替换，
+// 所以包裹前要先转义反斜杠（必须最先）、双引号、$ 和反引号。
+func quoteArgForShell(s string) string {
+	if s == "" {
+		return `""`
+	}
+	safe := true
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("_@%+=:,./-", r):
+		default:
+			safe = false
+		}
+		if !safe {
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, `$`, `\$`)
+	s = strings.ReplaceAll(s, "`", "\\`")
+	return `"` + s + `"`
+}
+
 // hideWindow 在 POSIX 下没有意义。
 func hideWindow(_ *exec.Cmd) {}
 

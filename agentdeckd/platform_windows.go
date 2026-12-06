@@ -58,6 +58,19 @@ func ptyAvailable() error {
 	return nil
 }
 
+// quoteArgForShell 沿用 cmd 的引号约定（Windows 下反斜杠是路径分隔符，
+// 不能套用 POSIX 的转义规则）。
+func quoteArgForShell(s string) string {
+	if s == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(s, " \t\n\"&|<>^") {
+		return s
+	}
+	escaped := strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + escaped + `"`
+}
+
 // wrapCommand 决定怎么把命令交给 ConPTY：
 // .exe 直接跑，其余（.cmd/.bat/裸命令）用 cmd.exe /c 包一层。
 func wrapCommand(command string) string {

@@ -278,15 +278,11 @@ func buildAgentCommand(def AgentDef, path string, prompt string) string {
 	return strings.Join(parts, " ")
 }
 
+// quoteArg 按当前平台的 shell 规则引用单个参数。
+// POSIX 下必须按 sh 双引号规则转义（反引号、$ 在双引号内仍会触发命令替换）；
+// Windows 下沿用 cmd 的引号约定，两套规则不同，实现放在各自的平台文件里。
 func quoteArg(s string) string {
-	if s == "" {
-		return `""`
-	}
-	if !strings.ContainsAny(s, " \t\n\"&|<>^") {
-		return s
-	}
-	escaped := strings.ReplaceAll(s, `"`, `\"`)
-	return `"` + escaped + `"`
+	return quoteArgForShell(s)
 }
 
 // oneLine 把多行文本压成一行，避免 TUI 提前提交。
