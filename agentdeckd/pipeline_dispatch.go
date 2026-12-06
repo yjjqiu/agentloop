@@ -60,7 +60,9 @@ func (m *PipelineManager) dispatch(run *pipelineRun, stage string) error {
 
 	// 驱动模式：每次阶段派发都是独立进程，角色身份靠启动参数和交接文件成立。
 	// 唯一的复用场景是同一阶段被打回后还在跑的终端（继续同一角色的修复）。
+	// 复用前重新占位（keepSessions 收尾时释放过槽位）；占不到位也不强杀正在跑的进程。
 	if id, ok := m.reuseSession(run, stage); ok {
+		m.acquireSlot(run, stage, cfg.maxLiveTerminals())
 		run.setSession(stage, id)
 		m.app.sessions.SetTitle(id, title)
 		m.app.sessions.SetAgent(id, agentID)
@@ -68,9 +70,22 @@ func (m *PipelineManager) dispatch(run *pipelineRun, stage string) error {
 		return nil
 	}
 
+	// 内存准入：可用内存太低时先不开新终端，避免把 4G 机器拖进 swap。
+	if avail := availableMemory(); avail > 0 && avail < 512<<20 {
+		run.set("waiting", fmt.Sprintf("可用内存不足（%dMB），暂缓启动终端", avail>>20))
+		return nil
+	}
+	// 终端槽位：小内存机器上限制同时存活的阶段终端数，超出就等上一阶段收尾。
+	limit := cfg.maxLiveTerminals()
+	if !m.acquireSlot(run, stage, limit) {
+		run.set("waiting", fmt.Sprintf("等待空闲终端（上限 %d 个）", limit))
+		return nil
+	}
+
 	command := buildAgentCommand(def, binPath, prompt)
 	session, err := m.app.sessions.Start(command, run.root)
 	if err != nil {
+		m.releaseSlot(run, stage)
 		return fmt.Errorf("启动 %s 失败: %w", def.Name, err)
 	}
 	run.setSession(stage, session.ID)

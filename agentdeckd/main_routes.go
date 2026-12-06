@@ -279,13 +279,57 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 		})
 	})
 
+	mux.HandleFunc("GET /api/v1/pipeline/stage-log", func(w http.ResponseWriter, r *http.Request) {
+		root := r.URL.Query().Get("root")
+		slug := r.URL.Query().Get("slug")
+		stage := r.URL.Query().Get("stage")
+		if root == "" || slug == "" || stage == "" {
+			writeError(w, http.StatusBadRequest, "缺少 root、slug 或 stage")
+			return
+		}
+		if strings.ContainsAny(slug, `/\`) || slug == "." || slug == ".." {
+			writeError(w, http.StatusBadRequest, "slug 不合法")
+			return
+		}
+		if _, ok := stageMeta[stage]; !ok {
+			writeError(w, http.StatusBadRequest, "未知阶段："+stage)
+			return
+		}
+		dir := filepath.Join(root, "artifacts", slug, ".agentdeck", "stages")
+		logRaw, err := os.ReadFile(filepath.Join(dir, stage+".log"))
+		if err != nil && !os.IsNotExist(err) {
+			writeError(w, http.StatusInternalServerError, "读取阶段日志失败："+err.Error())
+			return
+		}
+		// 日志只回传尾部，避免一次把几 MB 的 TUI 输出全塞进浏览器。
+		const maxLog = 256 << 10
+		truncated := len(logRaw) > maxLog
+		if truncated {
+			logRaw = logRaw[len(logRaw)-maxLog:]
+		}
+		var meta map[string]any
+		if raw, err := os.ReadFile(filepath.Join(dir, stage+".json")); err == nil {
+			_ = json.Unmarshal(raw, &meta)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"stage":     stage,
+			"slug":      slug,
+			"log":       string(logRaw),
+			"truncated": truncated,
+			"meta":      meta,
+		})
+	})
+
 	mux.HandleFunc("POST /api/v1/pipeline/config", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Root         string                `json:"root"`
-			StageAgents  map[string]StageAgent `json:"stageAgents"`
-			Auto         *bool                 `json:"auto"`
-			MaxReworks   *int                  `json:"maxReworks"`
-			KeepSessions *bool                 `json:"keepSessions"`
+			Root             string                `json:"root"`
+			StageAgents      map[string]StageAgent `json:"stageAgents"`
+			Auto             *bool                 `json:"auto"`
+			MaxReworks       *int                  `json:"maxReworks"`
+			KeepSessions     *bool                 `json:"keepSessions"`
+			MaxLiveTerminals *int                  `json:"maxLiveTerminals"`
+			IdleRecycleMin   *int                  `json:"idleRecycleMin"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Root == "" {
 			writeError(w, http.StatusBadRequest, "缺少 root")
@@ -303,6 +347,12 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 		}
 		if body.KeepSessions != nil {
 			cfg.KeepSessions = *body.KeepSessions
+		}
+		if body.MaxLiveTerminals != nil {
+			cfg.MaxLiveTerminals = *body.MaxLiveTerminals
+		}
+		if body.IdleRecycleMin != nil {
+			cfg.IdleRecycleMin = *body.IdleRecycleMin
 		}
 		a.pipes.SetConfig(body.Root, cfg)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})

@@ -149,8 +149,17 @@ func newestArtifact(run *pipelineRun, state wfState, stage string) time.Time {
 	return newest
 }
 
-// archiveStage 把阶段终端输出落到 artifacts，再关掉进程释放内存和租约。
-func (m *PipelineManager) archiveStage(run *pipelineRun, stage string) {
+// stageArchiveMeta 记录阶段终端的收尾信息，方便事后区分「正常完成」和「被回收」。
+type stageArchiveMeta struct {
+	Stage       string `json:"stage"`
+	Reason      string `json:"reason,omitempty"`
+	ArchivedAt  string `json:"archived_at"`
+	LogPath     string `json:"log_path,omitempty"`
+	HandoffPath string `json:"handoff_path,omitempty"`
+}
+
+// archiveStage 把阶段终端输出落到 artifacts；keepSessions 为 false 时关闭进程。
+func (m *PipelineManager) archiveStage(run *pipelineRun, stage, reason string) {
 	id := run.session(stage)
 	if id == "" {
 		return
@@ -159,7 +168,18 @@ func (m *PipelineManager) archiveStage(run *pipelineRun, stage string) {
 	if session != nil {
 		dir := filepath.Join(run.root, "artifacts", run.slug, ".agentdeck", "stages")
 		if err := os.MkdirAll(dir, 0o755); err == nil {
-			_ = os.WriteFile(filepath.Join(dir, stage+".log"), []byte(session.PlainText(512*1024)), 0o644)
+			logPath := filepath.Join(dir, stage+".log")
+			_ = os.WriteFile(logPath, []byte(session.PlainText(512*1024)), 0o644)
+			meta := stageArchiveMeta{
+				Stage:       stage,
+				Reason:      reason,
+				ArchivedAt:  time.Now().Format(time.RFC3339),
+				LogPath:     logPath,
+				HandoffPath: filepath.Join(run.root, "artifacts", run.slug, ".agentdeck", "handoff", stage+".md"),
+			}
+			if raw, err := json.MarshalIndent(meta, "", "  "); err == nil {
+				_ = os.WriteFile(filepath.Join(dir, stage+".json"), append(raw, '\n'), 0o644)
+			}
 		}
 	}
 	if m.configFor(run.root).KeepSessions {
@@ -167,6 +187,36 @@ func (m *PipelineManager) archiveStage(run *pipelineRun, stage string) {
 	}
 	m.app.sessions.Close(id)
 	run.clearSession(stage)
+}
+
+// finishStage 是阶段收尾的唯一入口：归档输出、关闭终端并归还槽位。
+// 阶段完成、失败、门禁不过、等人工确认、空闲回收都要走这里；否则暂停的 run
+// 会把 300–500MB 的 CLI 一直挂在内存里（4G 服务器最怕这个）。
+func (m *PipelineManager) finishStage(run *pipelineRun, stage, reason string) {
+	m.archiveStage(run, stage, reason)
+	m.releaseSlot(run, stage)
+}
+
+// reconcileSessions 回收已经自行退出的阶段终端：CLI 收工或崩溃后进程先没了，
+// 但绑定和槽位还留着；这里补归档、解除绑定并归还槽位。
+func (m *PipelineManager) reconcileSessions(run *pipelineRun) {
+	for _, stage := range run.sessionStages() {
+		id := run.session(stage)
+		if id == "" || m.sessionRunning(id) {
+			continue
+		}
+		m.finishStage(run, stage, "exited")
+	}
+}
+
+// sessionIdle 返回终端最后一次输出的时长；拿不到时返回 0。
+func (m *PipelineManager) sessionIdle(id string) time.Duration {
+	if session := m.app.sessions.get(id); session != nil {
+		if _, last := session.OutputSig(); !last.IsZero() {
+			return time.Since(last)
+		}
+	}
+	return 0
 }
 
 func nextStage(stage string) string {

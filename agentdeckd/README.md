@@ -314,6 +314,9 @@ CLI 表现一致。
 - 阶段完成时写 `artifacts/<slug>/.agentdeck/handoff/<STAGE>.md`（六节：inputs_used /
   outputs / decisions / assumptions / open_questions / next_focus），终端输出归档到
   `.agentdeck/stages/<STAGE>.log` 后关闭进程
+- 收尾统一走 `finishStage`：阶段完成、失败、打回、门禁暂停、等待人工确认、空闲回收都会
+  归档日志和同名 `.json`（收尾原因、归档时间、交接文件路径），再关闭终端；进程自行退出
+  的终端也会被调度循环补归档，不会留下悬空绑定和槽位
 - 产物门禁：阶段声称完成但 `artifact_path` 或预期目录里没有非空 Markdown 时暂停，不推进
 - 交接门禁：本阶段还要写六节齐全的 `handoff/<STAGE>.md`；缺失时暂停，避免下一阶段在
   没有上下文的情况下开工
@@ -326,6 +329,12 @@ CLI 表现一致。
 - CODE-REVIEW / TASK-04 失败时沿回退边打回 TASK-03，最多 `maxReworks` 轮（默认 2）；
   同一阶段返工时若原终端还活着就复用，否则新开进程，达到上限后暂停等人工
 - `auto=false` 时在 TASK-02 / CODE-REVIEW / TASK-04 三个门禁点暂停等人工确认
+- 内存控制（4G 服务器友好）：`maxLiveTerminals` 限制同时存活的阶段终端数（0 表示按内存
+  自动：<6G 1 个、<12G 2 个、其余 4 个）；可用内存不足 512MB 时暂缓开新终端；停在等待
+  状态超过 `idleRecycleMin`（默认 30 分钟，负数关闭）且终端输出也静止时归档回收，点
+  「继续」重开；`keepSessions=true` 时只归档不关闭（这类终端不受并发上限约束）
+- 阶段记录：`GET /api/v1/pipeline/stage-log?root=&slug=&stage=` 返回归档日志尾部（最多
+  256KB）和收尾元信息（原因 / 时间 / 交接文件），看板上的「阶段记录」按钮直接查看
 - 运行租约：驱动中的任务在 `.agentdeck/lease.json` 写 90 秒租约并每 25 秒续期；
   另一个 AgentDeck 实例正在驱动同一任务时拒绝启动，可显式「强制接管」覆盖
 - 项目装了 LoopForge 时自动识别 edition（`classic` 的各阶段命令 / `portable` 的

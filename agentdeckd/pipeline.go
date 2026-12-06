@@ -72,6 +72,48 @@ type PipelineConfig struct {
 	Auto         bool                  `json:"auto"`
 	MaxReworks   int                   `json:"maxReworks,omitempty"`   // 审查 / 测试打回的上限，默认 2
 	KeepSessions bool                  `json:"keepSessions,omitempty"` // 阶段结束后保留终端进程，默认归档后关闭
+	// MaxLiveTerminals 是同一时刻允许运行的流水线终端数；0 表示按内存自动
+	// （4G 机器 1 个，8G 左右 2 个）。内存小的服务器靠它把峰值压到一个 CLI。
+	MaxLiveTerminals int `json:"maxLiveTerminals,omitempty"`
+	// IdleRecycleMin 是 waiting 状态下回收终端的空闲分钟数；
+	// 0 表示默认 30 分钟，负数表示不回收。
+	IdleRecycleMin int `json:"idleRecycleMin,omitempty"`
+}
+
+// maxLiveTerminals 返回同时允许活跃的阶段终端数。
+func (c PipelineConfig) maxLiveTerminals() int {
+	if c.MaxLiveTerminals > 0 {
+		return c.MaxLiveTerminals
+	}
+	total, _ := readMemInfo()
+	switch {
+	case total == 0:
+		return 1
+	case total < 6<<30:
+		return 1
+	case total < 12<<30:
+		return 2
+	default:
+		return 4
+	}
+}
+
+// idleRecycle 返回 waiting 状态下回收终端的空闲时长；0 表示不回收。
+func (c PipelineConfig) idleRecycle() time.Duration {
+	switch {
+	case c.IdleRecycleMin < 0:
+		return 0
+	case c.IdleRecycleMin == 0:
+		return 30 * time.Minute
+	default:
+		return time.Duration(c.IdleRecycleMin) * time.Minute
+	}
+}
+
+// availableMemory 返回可用内存字节数；平台读不到时返回 0。
+func availableMemory() uint64 {
+	_, avail := readMemInfo()
+	return avail
 }
 
 func (c PipelineConfig) stageAgent(stage string) StageAgent {
@@ -234,6 +276,17 @@ func (r *pipelineRun) session(stage string) string {
 	return r.sessions[stage]
 }
 
+// sessionStages 返回当前仍绑定着终端的阶段快照。
+func (r *pipelineRun) sessionStages() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.sessions))
+	for stage := range r.sessions {
+		out = append(out, stage)
+	}
+	return out
+}
+
 func (r *pipelineRun) state() (status string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -257,6 +310,11 @@ type PipelineManager struct {
 	mu         sync.Mutex
 	runs       map[string]*pipelineRun
 	instanceID string
+
+	// live 记录当前占用终端的阶段（runKey|stage）。内存小的机器靠它把并发压住：
+	// 阶段收尾时必须 release，否则槽位泄漏会让后面的阶段一直排队。
+	liveMu sync.Mutex
+	live   map[string]struct{}
 }
 
 // NewPipelineManager 创建流水线管理器。
@@ -266,11 +324,49 @@ func NewPipelineManager(app *App) *PipelineManager {
 		app:        app,
 		runs:       make(map[string]*pipelineRun),
 		instanceID: fmt.Sprintf("%s:%d:%d", host, os.Getpid(), time.Now().UnixNano()),
+		live:       make(map[string]struct{}),
 	}
 }
 
 func pipeKey(root, slug string) string {
 	return filepath.Clean(root) + "|" + slug
+}
+
+// slotKey 是某次运行里某个阶段的终端槽位。
+func slotKey(run *pipelineRun, stage string) string {
+	return pipeKey(run.root, run.slug) + "|" + stage
+}
+
+// acquireSlot 申请一个阶段终端槽位；同阶段重复申请是幂等的。
+func (m *PipelineManager) acquireSlot(run *pipelineRun, stage string, limit int) bool {
+	if limit <= 0 {
+		limit = 1
+	}
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	key := slotKey(run, stage)
+	if _, ok := m.live[key]; ok {
+		return true
+	}
+	if len(m.live) >= limit {
+		return false
+	}
+	m.live[key] = struct{}{}
+	return true
+}
+
+// releaseSlot 归还阶段终端槽位；阶段收尾、进程退出、启动失败都要调用。
+func (m *PipelineManager) releaseSlot(run *pipelineRun, stage string) {
+	m.liveMu.Lock()
+	delete(m.live, slotKey(run, stage))
+	m.liveMu.Unlock()
+}
+
+// liveCount 返回当前占用的流水线终端槽位数。
+func (m *PipelineManager) liveCount() int {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	return len(m.live)
 }
 
 // —— 运行租约 ——
@@ -330,6 +426,8 @@ func (m *PipelineManager) loop(run *pipelineRun) {
 			return
 		case <-ticker.C:
 			m.renewLease(run)
+			// 暂停 / 停止的 run 也要回收自行退出的终端，否则槽位会被一直占着。
+			m.reconcileSessions(run)
 			status := run.state()
 			if status != "running" && status != "waiting" {
 				continue
@@ -367,8 +465,11 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 	switch state.status(stage) {
 	case "completed", "passed":
 		cfg := m.configFor(run.root)
+		// 先收尾再判断门禁：等人工确认或门禁不通过时终端已经关掉，
+		// 4G 服务器不会因为一个暂停的 run 常驻 500MB 的 CLI。
+		m.finishStage(run, stage, "completed")
 		if !cfg.Auto && gateStages[stage] && !run.isConfirmed(stage) {
-			run.set("paused", fmt.Sprintf("%s 已完成，等待人工确认", stage))
+			run.set("paused", fmt.Sprintf("%s 已完成，等待人工确认（终端已归档，确认后进入下一阶段）", stage))
 			return nil
 		}
 		// 产物门禁：阶段声称完成但黑板上的文件不存在 / 为空时，不推进。
@@ -387,10 +488,10 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 				// 主动重派一次：原会话可能还活着，不能让 sessionAlive 把重跑挡在门外。
 				return m.dispatch(run, stage)
 			}
-			run.set("paused", fmt.Sprintf("%s 声称完成，但%s", stage, err.Error()))
+			logPath := filepath.Join("artifacts", run.slug, ".agentdeck", "stages", stage+".log")
+			run.set("paused", fmt.Sprintf("%s 声称完成，但%s（终端日志：%s）", stage, err.Error(), logPath))
 			return nil
 		}
-		m.archiveStage(run, stage)
 		next := nextStage(stage)
 		if next == "" {
 			if err := patchState(path, func(mp map[string]any) {
@@ -420,11 +521,12 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 
 	case "failed", "blocked":
 		// 审查 / 测试失败时沿回退边回到开发阶段，而不是直接停下。
+		// 无论打回还是停下，本阶段终端都先归档回收。
 		cfg := m.configFor(run.root)
+		m.finishStage(run, stage, "failed")
 		target := reworkTarget(stage)
 		if target != "" && run.reworkCount(target) < cfg.maxReworks() {
 			round := run.bumpRework(target)
-			m.archiveStage(run, stage)
 			run.resetAttempt(target)
 			if err := patchState(path, func(mp map[string]any) {
 				mp["current_stage"] = target
@@ -448,6 +550,25 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 
 	if run.sessionAlive(m, stage) {
 		// CLI 还在跑，但状态文件长时间没动，多半是 TUI 在等用户回答。
+		// 等待太久就把终端归档回收，点“继续”时再重开一个。
+		cfg := m.configFor(run.root)
+		if recycle := cfg.idleRecycle(); recycle > 0 && !cfg.KeepSessions &&
+			idle > recycle && idle > 4*time.Minute {
+			outIdle := time.Duration(0)
+			if id := run.session(stage); id != "" {
+				outIdle = m.sessionIdle(id)
+			}
+			// 终端还在反复输出（TUI 动画）只说明进程活着，不代表任务有进展；
+			// 两样都静止超过阈值才回收，避免误杀真的在跑的长任务。
+			if outIdle >= recycle {
+				m.finishStage(run, stage, "idle")
+				// 回收是人工暂停的休息，不是启动失败；恢复后重新给足重试额度。
+				run.resetAttempt(stage)
+				run.set("paused", fmt.Sprintf("%s 已 %d 分钟没有进展，终端已归档并回收；点继续重开",
+					stage, int(idle.Minutes())))
+				return nil
+			}
+		}
 		if idle > 4*time.Minute {
 			run.set("waiting", fmt.Sprintf("%s 已 %d 分钟没有进展，可能在等你输入", stage, int(idle.Minutes())))
 		} else if run.state() == "waiting" {

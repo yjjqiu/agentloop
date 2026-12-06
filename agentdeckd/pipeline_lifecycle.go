@@ -138,6 +138,8 @@ func (m *PipelineManager) Start(root, slug, requirement string, force bool) (Pip
 	m.mu.Unlock()
 	if old != nil {
 		old.stop()
+		// 重启同一个任务时，旧 run 还开着的阶段终端先归档回收，避免两份内存并存。
+		m.closeRun(old)
 	}
 
 	if requirement != "" {
@@ -160,6 +162,13 @@ func (m *PipelineManager) Stop(root, slug string) {
 	run.set("stopped", "已停止")
 	run.stop()
 	m.releaseLease(run)
+}
+
+// closeRun 回收一个被替换的 run 还开着的阶段终端。
+func (m *PipelineManager) closeRun(run *pipelineRun) {
+	for _, stage := range run.sessionStages() {
+		m.finishStage(run, stage, "restarted")
+	}
 }
 
 // stop 幂等地结束调度循环。
@@ -268,7 +277,7 @@ func (m *PipelineManager) Reject(root, slug, stage, target, reason string) (Pipe
 
 	wasStopped := run.state() == "stopped"
 	round := run.bumpRework(target)
-	m.archiveStage(run, stage)
+	m.finishStage(run, stage, "rejected")
 	run.resetAttempt(target)
 	if err := writeRejectReason(root, slug, target, stage, reason, round); err != nil {
 		return PipelineRunView{}, err

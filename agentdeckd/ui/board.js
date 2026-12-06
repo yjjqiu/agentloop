@@ -14,6 +14,8 @@ const boardState = {
 const boardApi = {
   agents: () => req('/api/v1/agents').then((r) => r.agents || []),
   pipeline: (root) => req(`/api/v1/pipeline?root=${encodeURIComponent(root)}`),
+  stageLog: (root, slug, stage) => req('/api/v1/pipeline/stage-log?root=' +
+    `${encodeURIComponent(root)}&slug=${encodeURIComponent(slug)}&stage=${encodeURIComponent(stage)}`),
   savePipeline: (root, patch) => req('/api/v1/pipeline/config', {
     method: 'POST',
     body: JSON.stringify({ root, ...patch }),
@@ -302,6 +304,7 @@ function renderFlowDock(force) {
   const agents = $('flowAgents');
   const toggle = $('flowToggle');
   const term = $('flowTerm');
+  const record = $('flowRecord');
 
   if (!ctx) {
     $('flowTitle').textContent = '当前任务';
@@ -313,6 +316,8 @@ function renderFlowDock(force) {
     toggle.onclick = null;
     term.disabled = true;
     term.onclick = null;
+    record.disabled = true;
+    record.onclick = null;
     $('flowNext').hidden = true;
     $('flowReject').hidden = true;
     canvas.innerHTML = '<div class="flow-empty">点上方卡片选择一个任务，这里会显示它的阶段流程</div>';
@@ -434,6 +439,8 @@ function renderFlowDock(force) {
 
   term.disabled = false;
   term.onclick = () => openStageTerminal(project, run, pipe, pipe?.stage);
+  record.disabled = false;
+  record.onclick = () => openStageLog(project, run);
 
   // 人工打回：只有停在某个阶段（暂停 / 等你 / 出错 / 已停止）时才出现。
   const reject = $('flowReject');
@@ -938,6 +945,52 @@ const REJECT_DEFAULTS = {
   'TASK-02': 'TASK-01',
 };
 
+// —— 阶段记录：查看阶段终端收尾时归档的输出 ——
+let stageLogCtx = null;
+
+function openStageLog(project, run) {
+  stageLogCtx = { project, run };
+  const select = $('stageLogStage');
+  select.innerHTML = '';
+  for (const stage of STAGES) {
+    const opt = document.createElement('option');
+    opt.value = stage.key;
+    opt.textContent = `${stage.label} · ${stage.key}`;
+    select.appendChild(opt);
+  }
+  const cached = pipelineOf(project.path).runs.find((r) => r.slug === run.slug);
+  select.value = cached?.stage || run.currentStage || STAGES[0].key;
+  $('stageLogSub').textContent = `${run.taskId || run.slug} · 阶段结束、失败、打回或回收时都会留档`;
+  $('stageLogMeta').textContent = '';
+  $('stageLogBody').textContent = '';
+  $('stageLogModal').hidden = false;
+  loadStageLog();
+}
+
+async function loadStageLog() {
+  if (!stageLogCtx) return;
+  const { project, run } = stageLogCtx;
+  const stage = $('stageLogStage').value;
+  $('stageLogMeta').textContent = '';
+  $('stageLogBody').textContent = '加载中…';
+  try {
+    const data = await boardApi.stageLog(project.path, run.slug, stage);
+    const meta = data?.meta || {};
+    $('stageLogMeta').textContent = meta.archived_at
+      ? `归档于 ${relTime(meta.archived_at)} · 收尾原因：${meta.reason || '—'}${data.truncated ? ' · 仅显示末尾 256KB' : ''}`
+      : '这个阶段还没有归档记录';
+    $('stageLogBody').textContent = data?.log || '（暂无输出）';
+    $('stageLogBody').scrollTop = $('stageLogBody').scrollHeight;
+  } catch (error) {
+    $('stageLogBody').textContent = `读取失败：${error.message || error}`;
+  }
+}
+
+function closeStageLog() {
+  $('stageLogModal').hidden = true;
+  stageLogCtx = null;
+}
+
 let rejectCtx = null;
 
 function openReject(project, run, pipe) {
@@ -996,6 +1049,15 @@ async function confirmReject() {
     $('rejectOk').disabled = false;
   }
 }
+
+$('stageLogClose').addEventListener('click', closeStageLog);
+$('stageLogStage').addEventListener('change', loadStageLog);
+$('stageLogModal').addEventListener('click', (event) => {
+  if (event.target === $('stageLogModal')) closeStageLog();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !$('stageLogModal').hidden) closeStageLog();
+});
 
 $('rejectCancel').addEventListener('click', closeReject);
 $('rejectOk').addEventListener('click', confirmReject);

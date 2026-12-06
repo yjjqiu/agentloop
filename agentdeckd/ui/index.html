@@ -251,6 +251,7 @@
               <span class="flow-status" id="flowStatus">—</span>
               <div class="flow-actions">
                 <button id="flowTerm" class="btn mini" type="button">打开终端</button>
+                <button id="flowRecord" class="btn mini" type="button">阶段记录</button>
                 <button id="flowReject" class="btn mini" type="button" hidden>打回返工</button>
                 <button id="flowNext" class="btn mini" type="button" hidden>新建任务</button>
                 <button id="flowToggle" class="btn mini primary" type="button">启动流水线</button>
@@ -646,6 +647,25 @@
       <span class="modal-hint"><kbd>Esc</kbd> 取消</span>
       <button id="rejectCancel" class="btn ghost" type="button">取消</button>
       <button id="rejectOk" class="btn primary" type="button">确认打回</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="stageLogModal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>阶段记录</h2>
+      <p id="stageLogSub">阶段终端收尾时自动归档的输出，用来回看这一轮到底做了什么。</p>
+    </div>
+    <div class="field">
+      <label for="stageLogStage">阶段</label>
+      <select id="stageLogStage" class="wf-select"></select>
+    </div>
+    <p class="stage-log-meta" id="stageLogMeta"></p>
+    <pre class="stage-log" id="stageLogBody"></pre>
+    <div class="modal-foot">
+      <span class="modal-hint"><kbd>Esc</kbd> 关闭</span>
+      <button id="stageLogClose" class="btn ghost" type="button">关闭</button>
     </div>
   </div>
 </div>

@@ -441,6 +441,23 @@
 /* 按钮文字会在「打开终端 / 暂停 / 继续 / 重新启动 / 启动流水线」之间变化，
    统一最小宽度，保证同排按钮等宽且不随状态抖动。 */
 .flow-actions .btn { flex: none; min-width: 88px; }
+.flow-actions #flowRecord { min-width: 72px; }
+
+/* 阶段记录：终端收尾时归档的纯文本输出，等宽字体、尾部对齐。 */
+.stage-log-meta { margin: 0 0 8px; font-size: 12px; color: var(--text-faint); }
+.stage-log {
+  max-height: 46vh;
+  overflow: auto;
+  margin: 0 0 14px;
+  padding: 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .flow-canvas {
   flex: 1;
   min-height: 0;
