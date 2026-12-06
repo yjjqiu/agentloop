@@ -34,6 +34,9 @@ var stageMeta = map[string]struct {
 // gateStages 是默认的人工确认点。
 var gateStages = map[string]bool{"TASK-02": true, "CODE-REVIEW": true, "TASK-04": true}
 
+// gateGracePeriod 是门禁失败后的宽限期：agent 可能先写 state 再落盘产物。
+const gateGracePeriod = 2 * time.Minute
+
 // StageAgent 是某个阶段用哪款 CLI 执行，以及只属于这个阶段的额外参数。
 // 旧配置里直接写字符串（"claude-code"），StageAgent 的 UnmarshalJSON 会兼容。
 type StageAgent struct {
@@ -78,6 +81,9 @@ type PipelineConfig struct {
 	// IdleRecycleMin 是 waiting 状态下回收终端的空闲分钟数；
 	// 0 表示默认 30 分钟，负数表示不回收。
 	IdleRecycleMin int `json:"idleRecycleMin,omitempty"`
+	// StageTimeoutMin 是单个阶段从派发起的硬超时分钟数；
+	// 0 表示默认 120 分钟，负数表示不限制。CLI 空转刷屏时靠它兜底。
+	StageTimeoutMin int `json:"stageTimeoutMin,omitempty"`
 }
 
 // maxLiveTerminals 返回同时允许活跃的阶段终端数。
@@ -95,6 +101,18 @@ func (c PipelineConfig) maxLiveTerminals() int {
 		return 2
 	default:
 		return 4
+	}
+}
+
+// stageTimeout 返回单个阶段从派发起算的硬超时；0 表示不限制。
+func (c PipelineConfig) stageTimeout() time.Duration {
+	switch {
+	case c.StageTimeoutMin < 0:
+		return 0
+	case c.StageTimeoutMin == 0:
+		return 120 * time.Minute
+	default:
+		return time.Duration(c.StageTimeoutMin) * time.Minute
 	}
 }
 
@@ -148,24 +166,26 @@ type PipelineRunView struct {
 
 // pipelineRun 是内存里的调度状态，不持久化。
 type pipelineRun struct {
-	mu           sync.Mutex
-	root         string
-	slug         string
-	status       string
-	message      string
-	stage        string
-	sessions     map[string]string
-	attempts     map[string]int
-	dispatched   map[string]time.Time
-	confirmed    map[string]bool
-	reworks      map[string]int
-	editions     map[string]string
-	stateMtime   time.Time
-	stateChanged time.Time
-	leaseAt      time.Time
-	startedAt    time.Time
-	cancel       chan struct{}
-	cancelOnce   sync.Once
+	mu            sync.Mutex
+	root          string
+	slug          string
+	status        string
+	message       string
+	stage         string
+	sessions      map[string]string
+	attempts      map[string]int
+	dispatched    map[string]time.Time
+	confirmed     map[string]bool
+	reworks       map[string]int
+	editions      map[string]string
+	stateMtime    time.Time
+	stateChanged  time.Time
+	leaseAt       time.Time
+	startedAt     time.Time
+	gateStage     string    // 门禁连续失败对应的阶段
+	gateFailSince time.Time // 该阶段门禁首次失败时间，用于宽限期复检
+	cancel        chan struct{}
+	cancelOnce    sync.Once
 }
 
 func (r *pipelineRun) view() PipelineRunView {
@@ -291,6 +311,37 @@ func (r *pipelineRun) state() (status string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.status
+}
+
+// noteGateFail 记录门禁首次失败时间；同一阶段连续失败时返回已等待的时长。
+// 阶段切换后重新计时，避免上一阶段的失败时间影响新阶段。
+func (r *pipelineRun) noteGateFail(stage string) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gateStage != stage || r.gateFailSince.IsZero() {
+		r.gateStage = stage
+		r.gateFailSince = time.Now()
+	}
+	return time.Since(r.gateFailSince)
+}
+
+// clearGateFail 清掉门禁失败标记：门禁通过或阶段切换时调用。
+func (r *pipelineRun) clearGateFail() {
+	r.mu.Lock()
+	r.gateStage = ""
+	r.gateFailSince = time.Time{}
+	r.mu.Unlock()
+}
+
+// clearGateFailStage 只清掉指定阶段的门禁失败标记；阶段重新派发时调用，
+// 保证新一轮派发重新获得完整的宽限期，而不是继承上一轮的计时。
+func (r *pipelineRun) clearGateFailStage(stage string) {
+	r.mu.Lock()
+	if r.gateStage == stage {
+		r.gateStage = ""
+		r.gateFailSince = time.Time{}
+	}
+	r.mu.Unlock()
 }
 
 // noteState 记录 workflow-state.json 的修改时间，返回距上次变化过了多久。
@@ -462,21 +513,23 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 	}
 	run.setStage(stage)
 
-	switch state.status(stage) {
+	status := state.status(stage)
+	// 阶段不再是 completed/passed（被外部改回 running/pending 等）时清掉门禁计时，
+	// 避免下一轮门禁失败直接吃掉上一轮残留的宽限期。
+	if status != "completed" && status != "passed" {
+		run.clearGateFailStage(stage)
+	}
+
+	switch status {
 	case "completed", "passed":
 		cfg := m.configFor(run.root)
-		// 先收尾再判断门禁：等人工确认或门禁不通过时终端已经关掉，
-		// 4G 服务器不会因为一个暂停的 run 常驻 500MB 的 CLI。
-		m.finishStage(run, stage, "completed")
-		if !cfg.Auto && gateStages[stage] && !run.isConfirmed(stage) {
-			run.set("paused", fmt.Sprintf("%s 已完成，等待人工确认（终端已归档，确认后进入下一阶段）", stage))
-			return nil
-		}
-		// 产物门禁：阶段声称完成但黑板上的文件不存在 / 为空时，不推进。
+		// 先判断门禁再收尾：产物可能由同一个 CLI 在标记 completed 之后才落盘，
+		// 提前关掉终端就等不到晚到的产物；宽限期内不关终端，保持 running 复检。
 		if err := m.checkGate(run, state, stage); err != nil {
 			// 用户已经点过“继续”：确认只消费一次，直接把本阶段打回待执行重跑。
 			if run.isConfirmed(stage) {
 				run.clearConfirm(stage)
+				run.clearGateFail()
 				run.resetAttempt(stage)
 				if perr := patchState(path, func(mp map[string]any) {
 					setStageStatus(mp, stage, "pending")
@@ -485,11 +538,30 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 					return perr
 				}
 				run.set("running", fmt.Sprintf("已确认，重新执行 %s", stageMeta[stage].Label))
+				// 重跑前先按既有语义收尾：keepSessions=false 时关掉旧进程，
+				// keepSessions=true 时保留原会话，让 dispatch 里的 reuseSession 继续复用。
+				m.finishStage(run, stage, "completed")
 				// 主动重派一次：原会话可能还活着，不能让 sessionAlive 把重跑挡在门外。
 				return m.dispatch(run, stage)
 			}
+			// agent 可能先写 state、过几分钟才落盘产物：先给宽限期并保持 running
+			// 继续复检，只有连续失败超过宽限期才暂停，避免晚到的产物把 run 卡死。
+			if waited := run.noteGateFail(stage); waited < gateGracePeriod {
+				run.set("running", fmt.Sprintf("%s 产物门禁未通过，宽限期内复检：%s", stage, err.Error()))
+				return nil
+			}
+			// 超过宽限期仍未落盘：收尾终端再暂停，避免一直占着 CLI 的内存。
+			m.finishStage(run, stage, "completed")
 			logPath := filepath.Join("artifacts", run.slug, ".agentdeck", "stages", stage+".log")
 			run.set("paused", fmt.Sprintf("%s 声称完成，但%s（终端日志：%s）", stage, err.Error(), logPath))
+			return nil
+		}
+		run.clearGateFail()
+		// 门禁通过后再收尾：等人工确认或进入下一阶段时终端已经关掉，
+		// 4G 服务器不会因为一个暂停的 run 常驻 500MB 的 CLI。
+		m.finishStage(run, stage, "completed")
+		if !cfg.Auto && gateStages[stage] && !run.isConfirmed(stage) {
+			run.set("paused", fmt.Sprintf("%s 已完成，等待人工确认（终端已归档，确认后进入下一阶段）", stage))
 			return nil
 		}
 		next := nextStage(stage)
@@ -539,6 +611,7 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 			}); err != nil {
 				return err
 			}
+			run.clearGateFail()
 			run.setStage(target)
 			run.set("running", fmt.Sprintf("%s 未通过，已打回 %s（第 %d 轮）",
 				stageMeta[stage].Label, stageMeta[target].Label, round))
@@ -549,9 +622,23 @@ func (m *PipelineManager) step(run *pipelineRun) error {
 	}
 
 	if run.sessionAlive(m, stage) {
+		cfg := m.configFor(run.root)
+		// 阶段硬超时：CLI 空转刷屏时「状态文件不动 + 终端无输出」永远不成立，
+		// 必须按本轮派发时长兜底；终端输出活跃度不能绕过它。
+		if timeout := cfg.stageTimeout(); timeout > 0 {
+			if at, ok := run.dispatchedAt(stage); ok && !at.IsZero() && time.Since(at) > timeout {
+				ran := time.Since(at)
+				// 硬超时是安全上限：keepSessions 也必须真正关闭终端并解绑。
+				m.finishStageForce(run, stage, "timeout")
+				// 清掉派发记录，恢复后才会重新派发并重新计时。
+				run.resetAttempt(stage)
+				run.set("paused", fmt.Sprintf("%s 已运行 %d 分钟超过上限，终端已回收；点继续重开",
+					stage, int(ran.Minutes())))
+				return nil
+			}
+		}
 		// CLI 还在跑，但状态文件长时间没动，多半是 TUI 在等用户回答。
 		// 等待太久就把终端归档回收，点“继续”时再重开一个。
-		cfg := m.configFor(run.root)
 		if recycle := cfg.idleRecycle(); recycle > 0 && !cfg.KeepSessions &&
 			idle > recycle && idle > 4*time.Minute {
 			outIdle := time.Duration(0)

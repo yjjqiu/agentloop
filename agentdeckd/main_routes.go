@@ -330,6 +330,7 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 			KeepSessions     *bool                 `json:"keepSessions"`
 			MaxLiveTerminals *int                  `json:"maxLiveTerminals"`
 			IdleRecycleMin   *int                  `json:"idleRecycleMin"`
+			StageTimeoutMin  *int                  `json:"stageTimeoutMin"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Root == "" {
 			writeError(w, http.StatusBadRequest, "缺少 root")
@@ -353,6 +354,9 @@ func (a *App) registerPipelineRoutes(mux *http.ServeMux) {
 		}
 		if body.IdleRecycleMin != nil {
 			cfg.IdleRecycleMin = *body.IdleRecycleMin
+		}
+		if body.StageTimeoutMin != nil {
+			cfg.StageTimeoutMin = *body.StageTimeoutMin
 		}
 		a.pipes.SetConfig(body.Root, cfg)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})

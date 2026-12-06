@@ -36,10 +36,7 @@ func (m *PipelineManager) checkGate(run *pipelineRun, state wfState, stage strin
 func (m *PipelineManager) checkArtifact(run *pipelineRun, state wfState, stage string) error {
 	dir := filepath.Join(run.root, "artifacts", run.slug)
 	check := func(p string) error {
-		abs := p
-		if !filepath.IsAbs(abs) {
-			abs = filepath.Join(dir, abs)
-		}
+		abs := resolveArtifactPath(run, p)
 		info, err := os.Stat(abs)
 		if err != nil || info.IsDir() || info.Size() == 0 {
 			return fmt.Errorf("产物不存在或为空：%s", p)

@@ -78,6 +78,44 @@ func setStageStatus(doc map[string]any, stage, status string) {
 	entry["status"] = status
 }
 
+// resolveArtifactPath 把阶段上报的产物路径解析成实际文件路径。
+// 相对路径先按项目根目录解析（如 artifacts/<slug>/01-requirement/xxx.md）；
+// 该处不存在时兼容旧写法，再按 artifacts/<slug> 目录解析；绝对路径原样返回。
+// 最终路径必须落在项目根目录之内，防止 ../ 之类的相对路径逃出项目。
+func resolveArtifactPath(run *pipelineRun, p string) string {
+	if p == "" {
+		return ""
+	}
+	root := filepath.Clean(run.root)
+	var abs string
+	if filepath.IsAbs(p) {
+		abs = filepath.Clean(p)
+	} else if rootPath := filepath.Join(root, p); fileExists(rootPath) {
+		abs = rootPath
+	} else {
+		abs = filepath.Join(root, "artifacts", run.slug, p)
+	}
+	if !withinDir(root, abs) {
+		return ""
+	}
+	return abs
+}
+
+// fileExists 判断路径是否真实存在；解析产物路径时用来区分两种相对写法。
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// withinDir 判断 path 是否位于 dir 之内（含 dir 本身）；只做词法校验，不展开符号链接。
+func withinDir(dir, path string) bool {
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // stageArtifactPath 取出阶段上报的产物路径。
 func stageArtifactPath(state wfState, stage string) string {
 	raw, ok := state.Stages[stage]
@@ -114,8 +152,9 @@ func newestArtifact(run *pipelineRun, state wfState, stage string) time.Time {
 	dir := filepath.Join(run.root, "artifacts", run.slug)
 	var newest time.Time
 	touch := func(p string) {
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, p)
+		p = resolveArtifactPath(run, p)
+		if p == "" {
+			return
 		}
 		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.ModTime().After(newest) {
 			newest = info.ModTime()
@@ -159,7 +198,8 @@ type stageArchiveMeta struct {
 }
 
 // archiveStage 把阶段终端输出落到 artifacts；keepSessions 为 false 时关闭进程。
-func (m *PipelineManager) archiveStage(run *pipelineRun, stage, reason string) {
+// force 为 true 时无视 keepSessions 强制关闭，供硬超时这类安全上限使用。
+func (m *PipelineManager) archiveStage(run *pipelineRun, stage, reason string, force bool) {
 	id := run.session(stage)
 	if id == "" {
 		return
@@ -182,7 +222,7 @@ func (m *PipelineManager) archiveStage(run *pipelineRun, stage, reason string) {
 			}
 		}
 	}
-	if m.configFor(run.root).KeepSessions {
+	if !force && m.configFor(run.root).KeepSessions {
 		return
 	}
 	m.app.sessions.Close(id)
@@ -193,7 +233,14 @@ func (m *PipelineManager) archiveStage(run *pipelineRun, stage, reason string) {
 // 阶段完成、失败、门禁不过、等人工确认、空闲回收都要走这里；否则暂停的 run
 // 会把 300–500MB 的 CLI 一直挂在内存里（4G 服务器最怕这个）。
 func (m *PipelineManager) finishStage(run *pipelineRun, stage, reason string) {
-	m.archiveStage(run, stage, reason)
+	m.archiveStage(run, stage, reason, false)
+	m.releaseSlot(run, stage)
+}
+
+// finishStageForce 是硬超时的收尾入口：即使 keepSessions 也强制关闭终端，
+// 否则超时后进程继续跑，而派发记录已被清掉，恢复后既不会再超时也不会重派。
+func (m *PipelineManager) finishStageForce(run *pipelineRun, stage, reason string) {
+	m.archiveStage(run, stage, reason, true)
 	m.releaseSlot(run, stage)
 }
 

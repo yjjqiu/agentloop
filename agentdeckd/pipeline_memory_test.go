@@ -176,6 +176,31 @@ func TestFinishStageKeepSessions(t *testing.T) {
 	}
 }
 
+// TestFinishStageForceKeepSessions 校验硬超时即使 keepSessions=true 也强制关闭终端并解绑。
+func TestFinishStageForceKeepSessions(t *testing.T) {
+	root := t.TempDir()
+	m, run := newPipelineTestManager(root)
+	m.app.config.Pipelines[root] = PipelineConfig{KeepSessions: true}
+	session := addPipelineTestSession(m, "s1", "timeout", "running")
+	run.sessions["TASK-01"] = "s1"
+	m.acquireSlot(run, "TASK-01", 2)
+
+	m.finishStageForce(run, "TASK-01", "timeout")
+
+	if !session.pty.(*stubPty).closed {
+		t.Fatal("硬超时即使 keepSessions=true 也应关闭终端")
+	}
+	if m.app.sessions.Count() != 0 {
+		t.Fatalf("会话应被移除，剩余 %d", m.app.sessions.Count())
+	}
+	if run.session("TASK-01") != "" {
+		t.Fatal("阶段与会话的绑定应被清除")
+	}
+	if m.liveCount() != 0 {
+		t.Fatalf("槽位应归还，实际仍占用 %d", m.liveCount())
+	}
+}
+
 // TestReconcileSessionsArchivesExited 校验进程已退出的终端会被补归档并释放槽位。
 func TestReconcileSessionsArchivesExited(t *testing.T) {
 	root := t.TempDir()

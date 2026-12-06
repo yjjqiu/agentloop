@@ -17,6 +17,8 @@ func (r *pipelineRun) sessionAlive(m *PipelineManager, stage string) bool {
 }
 
 func (m *PipelineManager) dispatch(run *pipelineRun, stage string) error {
+	// 新一轮派发必须重新获得完整的门禁宽限期，不能继承上一轮残留的计时。
+	run.clearGateFailStage(stage)
 	cfg := m.configFor(run.root)
 	sa := cfg.stageAgent(stage)
 	agentID := sa.Agent
